@@ -103,6 +103,7 @@ interface PersistedSchedulerState {
   sessionQStashToken?: string | null;
   sessionQStashUrl?: string | null;
   scheduledReminders?: ScheduledReminder[];
+  acknowledgedTriggers?: Array<[string, number]>;
   lastCronPingAt?: string | null;
 }
 
@@ -223,6 +224,20 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
               }
             }
           }
+          if (Array.isArray(parsed.acknowledgedTriggers)) {
+            for (const pair of parsed.acknowledgedTriggers.slice(-500)) {
+              if (
+                Array.isArray(pair) &&
+                pair.length === 2 &&
+                typeof pair[0] === 'string' &&
+                TASK_ID_REGEX.test(pair[0]) &&
+                typeof pair[1] === 'number' &&
+                Number.isFinite(pair[1])
+              ) {
+                acknowledgedTriggers.set(pair[0], pair[1]);
+              }
+            }
+          }
         }
       } catch {
         // Ignore corrupted or inaccessible local state file
@@ -248,6 +263,7 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
         sessionQStashUrl,
         lastCronPingAt,
         scheduledReminders: Array.from(scheduledReminders.values()).filter((r) => !r.sent),
+        acknowledgedTriggers: Array.from(acknowledgedTriggers.entries()).slice(-500),
       };
       const tmpPath = `${stateFilePath}.${process.pid}.tmp`;
       fs.writeFileSync(tmpPath, JSON.stringify(payload), { mode: 0o600 });
@@ -603,6 +619,7 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
       if (item.qstashMessageId) {
         if (now < item.triggerAtMs + 2_000) continue;
         item.sent = true;
+        acknowledgedTriggers.set(taskId, item.triggerAtMs);
         dispatchedReminders.set(taskId, {
           taskId,
           taskTitle: item.taskTitle,
@@ -632,6 +649,7 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
 
       if (result.ok) {
         const msgId = result.result?.message_id ?? null;
+        acknowledgedTriggers.set(taskId, item.triggerAtMs);
         dispatchedReminders.set(taskId, {
           taskId,
           taskTitle: item.taskTitle,
@@ -1139,9 +1157,25 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
           continue;
         }
 
-        // Never locally fire an alarm that the client already handed off to QStash once its trigger passed
-        if (raw.alreadyCloudScheduled === true && triggerAtMs <= now + 2_000) {
-          acknowledgedTriggers.set(taskId, triggerAtMs);
+        // Never locally re-send a past-due alarm when QStash is active or the client flagged it as cloud-scheduled.
+        // Reconcile it cleanly via dispatchedReminders so the client marks it notified without duplicating the Telegram message.
+        if (
+          (raw.alreadyCloudScheduled === true && triggerAtMs <= now + 2_000) ||
+          (activeQStash && triggerAtMs <= now - 2_000)
+        ) {
+          if (acknowledgedTriggers.get(taskId) !== triggerAtMs) {
+            acknowledgedTriggers.set(taskId, triggerAtMs);
+            dispatchedReminders.set(taskId, {
+              taskId,
+              taskTitle,
+              chatId,
+              triggerAtMs,
+              messageId: null,
+              sentAt: new Date(now).toISOString(),
+              deliveryStatus: 'enviada',
+              detail: 'Alarma entregada previamente desde la nube (QStash)',
+            });
+          }
           continue;
         }
 
@@ -1311,6 +1345,7 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
         dispatchedReminders.delete(taskId);
       }
       pruneDispatchCaches();
+      persistState();
       res.json({ ok: true });
     }
   );

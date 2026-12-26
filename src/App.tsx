@@ -162,7 +162,10 @@ export default function App() {
             if (matchedTimer && !matchedTimer.fired) {
               markQuickTimerFired(matchedTimer.id);
             }
-            alertedTitle = item.taskTitle;
+            // Only chime/banner if the alarm fired right now (not a historical cloud alarm reconciled on reopen)
+            if (Math.abs(Date.now() - item.triggerAtMs) <= 20_000) {
+              alertedTitle = item.taskTitle;
+            }
           }
           await recordNotificationLog({
             taskId: item.taskId,
@@ -319,6 +322,9 @@ export default function App() {
     [telegramStatus.cloudScheduledIds]
   );
 
+  const qstashActive =
+    Boolean(telegramStatus.qstashConfigured) || Boolean(store.profile.qstashToken.trim());
+
   const armedAlarms = useMemo<ArmedAlarmViewItem[]>(() => {
     const items: ArmedAlarmViewItem[] = [];
     const now = Date.now();
@@ -327,8 +333,11 @@ export default function App() {
       if (timer.fired) continue;
       const alreadyCloud =
         cloudScheduledSet.has(timer.id) || timer.cloudScheduledTriggerMs === timer.triggerAtMs;
-      // Already handed off to QStash and trigger time has passed -> never re-arm or duplicate
-      if (timer.cloudScheduledTriggerMs === timer.triggerAtMs && now >= timer.triggerAtMs) {
+      // Already handed off to QStash (or QStash active and trigger passed while app was closed) -> never re-arm or duplicate
+      if (
+        (timer.cloudScheduledTriggerMs === timer.triggerAtMs && now >= timer.triggerAtMs) ||
+        (qstashActive && now >= timer.triggerAtMs + 2_000)
+      ) {
         continue;
       }
       items.push({
@@ -350,8 +359,11 @@ export default function App() {
       if (triggerAtMs === null) continue;
       const alreadyCloud =
         cloudScheduledSet.has(task.id) || task.cloudScheduledTriggerMs === triggerAtMs;
-      // Already handed off to QStash and trigger time has passed -> reconcile locally without re-sending
-      if (task.cloudScheduledTriggerMs === triggerAtMs && now >= triggerAtMs) {
+      // Already handed off to QStash (or QStash active and trigger passed while app was closed) -> reconcile locally without re-sending
+      if (
+        (task.cloudScheduledTriggerMs === triggerAtMs && now >= triggerAtMs) ||
+        (qstashActive && now >= triggerAtMs + 2_000)
+      ) {
         continue;
       }
       items.push({
@@ -372,6 +384,7 @@ export default function App() {
     store.profile.reminderMinutesBefore,
     serverScheduledSet,
     cloudScheduledSet,
+    qstashActive,
   ]);
 
   // Reconcile alarms already delivered by Upstash QStash while the app was closed (prevents duplicate sends on reopen)
@@ -383,7 +396,10 @@ export default function App() {
       if (task.status !== 'pendiente' || task.notified || !task.reminderEnabled) continue;
       const triggerAtMs = computeTaskReminderTriggerMs(task, store.profile.reminderMinutesBefore);
       if (triggerAtMs === null) continue;
-      if (task.cloudScheduledTriggerMs === triggerAtMs && now >= triggerAtMs) {
+      const firedInCloud =
+        (task.cloudScheduledTriggerMs === triggerAtMs && now >= triggerAtMs) ||
+        (qstashActive && now >= triggerAtMs + 2_000 && now - triggerAtMs <= 24 * 3600_000);
+      if (firedInCloud) {
         const key = `cloud:${task.id}:${triggerAtMs}`;
         if (reconciledCloudKeysRef.current.has(key)) continue;
         reconciledCloudKeysRef.current.add(key);
@@ -400,7 +416,10 @@ export default function App() {
 
     for (const timer of store.quickTimers) {
       if (timer.fired) continue;
-      if (timer.cloudScheduledTriggerMs === timer.triggerAtMs && now >= timer.triggerAtMs) {
+      const firedInCloud =
+        (timer.cloudScheduledTriggerMs === timer.triggerAtMs && now >= timer.triggerAtMs) ||
+        (qstashActive && now >= timer.triggerAtMs + 2_000);
+      if (firedInCloud) {
         const key = `cloud:${timer.id}:${timer.triggerAtMs}`;
         if (reconciledCloudKeysRef.current.has(key)) continue;
         reconciledCloudKeysRef.current.add(key);
@@ -416,6 +435,7 @@ export default function App() {
     }
   }, [
     clockNowMs,
+    qstashActive,
     store.tasks,
     store.quickTimers,
     store.profile.reminderMinutesBefore,
