@@ -352,6 +352,7 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
           chat_id: payload.chatId,
           text: payload.text,
           disable_web_page_preview: true,
+          disable_notification: false,
         }),
         signal: controller.signal,
       });
@@ -626,6 +627,7 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
         chat_id: item.chatId,
         text: item.message,
         disable_web_page_preview: true,
+        disable_notification: false,
       });
 
       if (result.ok) {
@@ -1137,6 +1139,12 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
           continue;
         }
 
+        // Never locally fire an alarm that the client already handed off to QStash once its trigger passed
+        if (raw.alreadyCloudScheduled === true && triggerAtMs <= now + 2_000) {
+          acknowledgedTriggers.set(taskId, triggerAtMs);
+          continue;
+        }
+
         const priorDispatch = dispatchedReminders.get(taskId);
         if (
           priorDispatch &&
@@ -1157,6 +1165,16 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
 
         activeIds.add(taskId);
         const existing = scheduledReminders.get(taskId);
+        // Preserve an already-published QStash alarm when trigger time & chat match (prevents re-sending if message wording shifts across dueAt)
+        if (
+          existing &&
+          existing.qstashMessageId &&
+          existing.chatId === chatId &&
+          existing.triggerAtMs === triggerAtMs
+        ) {
+          accepted++;
+          continue;
+        }
         if (
           existing &&
           existing.chatId === chatId &&
@@ -1547,6 +1565,7 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
           chat_id: targetChatId,
           text: rawText,
           disable_web_page_preview: true,
+          disable_notification: false,
         }
       );
 

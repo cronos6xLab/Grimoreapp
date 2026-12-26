@@ -78,6 +78,8 @@ export default function App() {
 
   const {
     markTaskNotified,
+    markAlarmsCloudScheduled,
+    clearCloudScheduledFlags,
     markQuickTimerFired,
     recordNotificationLog,
     toggleTaskComplete,
@@ -109,6 +111,34 @@ export default function App() {
   savedQStashTokenRef.current = store.profile.qstashToken;
   const savedQStashUrlRef = useRef(store.profile.qstashUrl);
   savedQStashUrlRef.current = store.profile.qstashUrl;
+  const reminderMinutesRef = useRef(store.profile.reminderMinutesBefore);
+  reminderMinutesRef.current = store.profile.reminderMinutesBefore;
+  const reconciledCloudKeysRef = useRef<Set<string>>(new Set());
+
+  const persistCloudScheduledIds = useCallback(
+    (ids?: string[]) => {
+      if (!ids || ids.length === 0) return;
+      const entries: Array<{ id: string; triggerAtMs: number }> = [];
+      for (const id of ids) {
+        const timer = quickTimersRef.current.find((qt) => qt.id === id && !qt.fired);
+        if (timer) {
+          entries.push({ id: timer.id, triggerAtMs: timer.triggerAtMs });
+          continue;
+        }
+        const task = tasksRef.current.find((t) => t.id === id && !t.notified);
+        if (task) {
+          const triggerMs = computeTaskReminderTriggerMs(task, reminderMinutesRef.current);
+          if (triggerMs !== null) {
+            entries.push({ id: task.id, triggerAtMs: triggerMs });
+          }
+        }
+      }
+      if (entries.length > 0) {
+        markAlarmsCloudScheduled(entries);
+      }
+    },
+    [markAlarmsCloudScheduled]
+  );
 
   const reconcileServerDispatches = useCallback(
     async (dispatches?: TelegramDispatchEvent[]) => {
@@ -222,6 +252,7 @@ export default function App() {
       if (refreshed.ok && refreshed.data) {
         setTelegramStatusError(null);
         setTelegramStatus(refreshed.data);
+        persistCloudScheduledIds(refreshed.data.cloudScheduledIds);
         if (refreshed.data.recentDispatches && refreshed.data.recentDispatches.length > 0) {
           void reconcileServerDispatches(refreshed.data.recentDispatches);
         }
@@ -231,10 +262,11 @@ export default function App() {
 
     setTelegramStatusError(null);
     setTelegramStatus(result.data);
+    persistCloudScheduledIds(result.data.cloudScheduledIds);
     if (result.data.recentDispatches && result.data.recentDispatches.length > 0) {
       void reconcileServerDispatches(result.data.recentDispatches);
     }
-  }, [reconcileServerDispatches]);
+  }, [reconcileServerDispatches, persistCloudScheduledIds]);
 
   useEffect(() => {
     void refreshTelegramStatus();
@@ -293,13 +325,19 @@ export default function App() {
 
     for (const timer of store.quickTimers) {
       if (timer.fired) continue;
+      const alreadyCloud =
+        cloudScheduledSet.has(timer.id) || timer.cloudScheduledTriggerMs === timer.triggerAtMs;
+      // Already handed off to QStash and trigger time has passed -> never re-arm or duplicate
+      if (timer.cloudScheduledTriggerMs === timer.triggerAtMs && now >= timer.triggerAtMs) {
+        continue;
+      }
       items.push({
         id: timer.id,
         kind: 'timer',
         title: timer.label,
         triggerAtMs: timer.triggerAtMs,
-        syncedOnServer: serverScheduledSet.has(timer.id),
-        syncedOnCloud: cloudScheduledSet.has(timer.id),
+        syncedOnServer: serverScheduledSet.has(timer.id) || alreadyCloud,
+        syncedOnCloud: alreadyCloud,
         timer,
       });
     }
@@ -310,13 +348,19 @@ export default function App() {
       }
       const triggerAtMs = computeTaskReminderTriggerMs(task, store.profile.reminderMinutesBefore);
       if (triggerAtMs === null) continue;
+      const alreadyCloud =
+        cloudScheduledSet.has(task.id) || task.cloudScheduledTriggerMs === triggerAtMs;
+      // Already handed off to QStash and trigger time has passed -> reconcile locally without re-sending
+      if (task.cloudScheduledTriggerMs === triggerAtMs && now >= triggerAtMs) {
+        continue;
+      }
       items.push({
         id: task.id,
         kind: 'task',
         title: task.title,
         triggerAtMs,
-        syncedOnServer: serverScheduledSet.has(task.id),
-        syncedOnCloud: cloudScheduledSet.has(task.id),
+        syncedOnServer: serverScheduledSet.has(task.id) || alreadyCloud,
+        syncedOnCloud: alreadyCloud,
         task,
       });
     }
@@ -328,6 +372,57 @@ export default function App() {
     store.profile.reminderMinutesBefore,
     serverScheduledSet,
     cloudScheduledSet,
+  ]);
+
+  // Reconcile alarms already delivered by Upstash QStash while the app was closed (prevents duplicate sends on reopen)
+  useEffect(() => {
+    const now = clockNowMs;
+    const chatId = store.profile.telegramChatId.trim() || '00000';
+
+    for (const task of store.tasks) {
+      if (task.status !== 'pendiente' || task.notified || !task.reminderEnabled) continue;
+      const triggerAtMs = computeTaskReminderTriggerMs(task, store.profile.reminderMinutesBefore);
+      if (triggerAtMs === null) continue;
+      if (task.cloudScheduledTriggerMs === triggerAtMs && now >= triggerAtMs) {
+        const key = `cloud:${task.id}:${triggerAtMs}`;
+        if (reconciledCloudKeysRef.current.has(key)) continue;
+        reconciledCloudKeysRef.current.add(key);
+        void markTaskNotified(task);
+        void recordNotificationLog({
+          taskId: task.id,
+          taskTitle: task.title,
+          chatId,
+          deliveryStatus: 'enviada',
+          detail: 'Entregada automáticamente desde la nube (QStash)',
+        });
+      }
+    }
+
+    for (const timer of store.quickTimers) {
+      if (timer.fired) continue;
+      if (timer.cloudScheduledTriggerMs === timer.triggerAtMs && now >= timer.triggerAtMs) {
+        const key = `cloud:${timer.id}:${timer.triggerAtMs}`;
+        if (reconciledCloudKeysRef.current.has(key)) continue;
+        reconciledCloudKeysRef.current.add(key);
+        markQuickTimerFired(timer.id);
+        void recordNotificationLog({
+          taskId: timer.id,
+          taskTitle: timer.label,
+          chatId,
+          deliveryStatus: 'enviada',
+          detail: 'Temporizador entregado desde la nube (QStash)',
+        });
+      }
+    }
+  }, [
+    clockNowMs,
+    store.tasks,
+    store.quickTimers,
+    store.profile.reminderMinutesBefore,
+    store.profile.telegramChatId,
+    markTaskNotified,
+    markQuickTimerFired,
+    recordNotificationLog,
   ]);
 
   const sendTelegramText = useCallback(
@@ -453,6 +548,7 @@ export default function App() {
                 chatId: targetChat,
                 triggerAtMs: item.timer.triggerAtMs,
                 message: formatTelegramQuickTimer(item.timer),
+                alreadyCloudScheduled: Boolean(item.syncedOnCloud),
               };
             }
             const t = item.task!;
@@ -462,7 +558,9 @@ export default function App() {
               taskTitle: t.title,
               chatId: targetChat,
               triggerAtMs: item.triggerAtMs,
-              message: formatTelegramTaskReminder(t, catName),
+              // Pass triggerAtMs - 1000 so scheduled message text stays deterministic across dueAt
+              message: formatTelegramTaskReminder(t, catName, item.triggerAtMs - 1000),
+              alreadyCloudScheduled: Boolean(item.syncedOnCloud),
             };
           });
 
@@ -500,6 +598,7 @@ export default function App() {
         return;
       }
       const data = result.data;
+      persistCloudScheduledIds(data.cloudScheduledIds);
       setTelegramStatus((prev) => ({
         ...prev,
         scheduledCount:
@@ -531,6 +630,7 @@ export default function App() {
     armedAlarms,
     categoryMap,
     reconcileServerDispatches,
+    persistCloudScheduledIds,
   ]);
 
   const activeTabRef = useRef(activeTab);
@@ -562,6 +662,7 @@ export default function App() {
         },
       }).then((res) => {
         if (!res.ok || !res.data) return;
+        persistCloudScheduledIds(res.data.cloudScheduledIds);
         setTelegramStatus((prev) => ({
           ...prev,
           scheduledCount:
@@ -585,12 +686,13 @@ export default function App() {
       const now = Date.now();
       const tab = activeTabRef.current;
       const hasShortCountdown = armedAlarms.some((a) => a.triggerAtMs - now <= 3600_000);
-      if (tab === 'telegram' || (tab === 'tareas' && hasShortCountdown)) {
+      const hasDueCloud = armedAlarms.some((a) => a.syncedOnCloud && now >= a.triggerAtMs);
+      if (tab === 'telegram' || (tab === 'tareas' && hasShortCountdown) || hasDueCloud) {
         setClockNowMs(now);
       }
 
-      const hasDueNow = armedAlarms.some((a) => now >= a.triggerAtMs);
-      if (hasDueNow && store.profile.autoNotifyEnabled) {
+      const hasDueLocal = armedAlarms.some((a) => !a.syncedOnCloud && now >= a.triggerAtMs);
+      if (hasDueLocal && store.profile.autoNotifyEnabled) {
         const hasBot = telegramStatus.configured || Boolean(savedBotTokenRef.current.trim());
         const hasChat = Boolean(store.profile.telegramChatId.trim()) || telegramStatus.hasDefaultChatId;
         if (hasBot && hasChat) {
@@ -666,6 +768,7 @@ export default function App() {
           recentDispatches?: TelegramDispatchEvent[];
           lastCronPingAt?: string | null;
         };
+        persistCloudScheduledIds(payload.cloudScheduledIds);
         setTelegramStatus((prev) => ({
           ...prev,
           scheduledCount:
@@ -707,6 +810,7 @@ export default function App() {
     store.profile.telegramChatId,
     armedAlarms.length,
     reconcileServerDispatches,
+    persistCloudScheduledIds,
   ]);
 
   // Fallback background poll every 20s when alarms are active (if SSE is temporarily interrupted)
@@ -728,12 +832,13 @@ export default function App() {
   const handleDisconnectBot = useCallback(async () => {
     autoRehydratedTokenRef.current = '';
     store.clearSavedBotToken();
+    clearCloudScheduledFlags();
     await telegramApiFetch<{ ok?: boolean }>('/api/telegram/session-bot', {
       method: 'DELETE',
     });
     lastSchedulePayloadRef.current = '';
     await refreshTelegramStatus();
-  }, [store, refreshTelegramStatus]);
+  }, [store, clearCloudScheduledFlags, refreshTelegramStatus]);
 
   const handleSaveQStash = useCallback(
     async (qstashToken: string, qstashUrl: string) => {
@@ -748,12 +853,13 @@ export default function App() {
   const handleDisconnectQStash = useCallback(async () => {
     autoRehydratedQStashRef.current = '';
     store.clearSavedQStash();
+    clearCloudScheduledFlags();
     await telegramApiFetch<{ ok?: boolean }>('/api/telegram/qstash', {
       method: 'DELETE',
     });
     lastSchedulePayloadRef.current = '';
     await refreshTelegramStatus();
-  }, [store, refreshTelegramStatus]);
+  }, [store, clearCloudScheduledFlags, refreshTelegramStatus]);
 
   const handleToggleTaskComplete = useCallback(
     async (task: TaskItem) => {

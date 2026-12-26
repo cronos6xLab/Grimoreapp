@@ -584,7 +584,7 @@ test('Upstash QStash validates allowlisted regions, schedules directly to Telegr
     assert.equal(tickRes.json.dispatchedNow, 1);
     assert.equal(telegramSends.length, 0);
 
-    // 7. 10-second cloud test endpoint publishes directly to QStash with +10s Not-Before
+    // 7. 10-second cloud test endpoint publishes directly to QStash with +10s Not-Before and loud notification
     const testRes = await apiReq(baseUrl, '/api/telegram/qstash/test', 'POST', {
       chatId: TEST_CHAT_ID,
     });
@@ -592,6 +592,23 @@ test('Upstash QStash validates allowlisted regions, schedules directly to Telegr
     assert.equal(testRes.json.ok, true);
     assert.equal(qstashPublished.length, 3);
     assert.equal(qstashPublished[2].notBefore, String(Math.floor((fakeNow + 10_000) / 1000)));
+    assert.equal(qstashPublished[2].body.disable_notification, false);
+
+    // 8. Reopening app after a server restart with a past-due alarm flagged alreadyCloudScheduled NEVER re-sends locally
+    const reopenRes = await apiReq(baseUrl, '/api/telegram/schedule', 'POST', {
+      reminders: [
+        {
+          taskId: 'task_already_sent_in_cloud',
+          taskTitle: 'Alarma pasada en QStash',
+          chatId: TEST_CHAT_ID,
+          triggerAtMs: fakeNow - 60_000,
+          message: 'NOCTURNE GRIMOIRE — TAREA VENCIDA',
+          alreadyCloudScheduled: true,
+        },
+      ],
+    });
+    assert.equal(reopenRes.status, 200);
+    assert.equal(telegramSends.length, 0);
   } finally {
     bundle.dispose();
     await new Promise<void>((resolve) => server.close(() => resolve()));

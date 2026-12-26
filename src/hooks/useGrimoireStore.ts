@@ -157,6 +157,7 @@ export function useGrimoireStore() {
               reminderOffsetMinutes: payload.reminderOffsetMinutes,
               reminderMode: payload.reminderMode,
               notified: scheduleChanged ? false : t.notified,
+              cloudScheduledTriggerMs: scheduleChanged ? undefined : t.cloudScheduledTriggerMs,
               xpReward,
               links: payload.links,
               images: payload.images,
@@ -248,8 +249,63 @@ export function useGrimoireStore() {
     const nowIso = new Date().toISOString();
     setTasks((prev) =>
       prev.map((t) =>
-        t.id === task.id ? { ...t, notified: true, updatedAt: nowIso } : t
+        t.id === task.id
+          ? { ...t, notified: true, cloudScheduledTriggerMs: undefined, updatedAt: nowIso }
+          : t
       )
+    );
+  }, []);
+
+  const markAlarmsCloudScheduled = useCallback(
+    (entries: Array<{ id: string; triggerAtMs: number }>) => {
+      if (entries.length === 0) return;
+      const byId = new Map(entries.map((e) => [e.id, e.triggerAtMs]));
+      setTasks((prev) => {
+        let changed = false;
+        const next = prev.map((t) => {
+          const triggerMs = byId.get(t.id);
+          if (triggerMs !== undefined && t.cloudScheduledTriggerMs !== triggerMs) {
+            changed = true;
+            return { ...t, cloudScheduledTriggerMs: triggerMs };
+          }
+          return t;
+        });
+        return changed ? next : prev;
+      });
+      setQuickTimers((prev) => {
+        let changed = false;
+        const next = prev.map((qt) => {
+          const triggerMs = byId.get(qt.id);
+          if (triggerMs !== undefined && qt.cloudScheduledTriggerMs !== triggerMs) {
+            changed = true;
+            return { ...qt, cloudScheduledTriggerMs: triggerMs };
+          }
+          return qt;
+        });
+        return changed ? next : prev;
+      });
+    },
+    []
+  );
+
+  const clearCloudScheduledFlags = useCallback(() => {
+    setTasks((prev) =>
+      prev.some((t) => t.cloudScheduledTriggerMs !== undefined)
+        ? prev.map((t) =>
+            t.cloudScheduledTriggerMs !== undefined
+              ? { ...t, cloudScheduledTriggerMs: undefined }
+              : t
+          )
+        : prev
+    );
+    setQuickTimers((prev) =>
+      prev.some((qt) => qt.cloudScheduledTriggerMs !== undefined)
+        ? prev.map((qt) =>
+            qt.cloudScheduledTriggerMs !== undefined
+              ? { ...qt, cloudScheduledTriggerMs: undefined }
+              : qt
+          )
+        : prev
     );
   }, []);
 
@@ -415,7 +471,9 @@ export function useGrimoireStore() {
 
   const markQuickTimerFired = useCallback((timerId: string) => {
     setQuickTimers((prev) =>
-      prev.map((t) => (t.id === timerId ? { ...t, fired: true } : t))
+      prev.map((t) =>
+        t.id === timerId ? { ...t, fired: true, cloudScheduledTriggerMs: undefined } : t
+      )
     );
   }, []);
 
@@ -432,6 +490,8 @@ export function useGrimoireStore() {
     saveTask,
     toggleTaskComplete,
     markTaskNotified,
+    markAlarmsCloudScheduled,
+    clearCloudScheduledFlags,
     deleteTask,
     saveCategory,
     deleteCategory,

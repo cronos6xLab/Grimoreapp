@@ -52,6 +52,7 @@ export interface TaskItem {
   reminderOffsetMinutes?: number; // Per-task minutes before dueAt (0 = exact alarm/timer)
   reminderMode?: ReminderMode;
   notified: boolean;
+  cloudScheduledTriggerMs?: number;
   xpReward: number;
   links: TaskLink[];
   images: TaskImage[];
@@ -66,6 +67,7 @@ export interface QuickTimerItem {
   durationSec: number;
   createdAt: string;
   fired: boolean;
+  cloudScheduledTriggerMs?: number;
 }
 
 export interface NotificationLog {

@@ -1205,6 +1205,10 @@ export function TelegramView({
                   {busyAction === 'test-qstash' ? 'Programando...' : 'Probar nube (10 s)'}
                 </button>
               </div>
+
+              <p className="text-[11px] text-[#A99F8C] leading-relaxed pt-1 border-t border-[#3B82C4]/20">
+                <strong className="text-[#E6C67A]">Si Telegram no suena con la pantalla bloqueada:</strong> verifica que el chat de tu bot no esté silenciado, cierra Telegram Web/Desktop si lo tienes abierto en PC (Telegram pausa las alertas del móvil cuando detecta sesión activa en escritorio) y en Android pon Telegram en Batería → Sin restricciones.
+              </p>
             </form>
           </section>
         </div>
