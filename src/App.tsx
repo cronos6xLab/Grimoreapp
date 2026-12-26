@@ -45,6 +45,7 @@ import {
   shouldAutoScheduleTaskReminder,
 } from './utils/grimoireLogic';
 import { playGothicAlarmChime } from './utils/alarmAudio';
+import { createBackgroundTicker } from './utils/backgroundTicker';
 import { telegramApiFetch } from './utils/telegramApi';
 
 const EMPTY_TELEGRAM_STATUS: TelegramServerStatus = {
@@ -82,6 +83,7 @@ export default function App() {
 
   const [telegramStatus, setTelegramStatus] = useState<TelegramServerStatus>(EMPTY_TELEGRAM_STATUS);
   const [telegramStatusError, setTelegramStatusError] = useState<string | null>(null);
+  const [liveStreamConnected, setLiveStreamConnected] = useState(false);
   const [sendingTelegramTaskId, setSendingTelegramTaskId] = useState<string | null>(null);
   const [bannerFeedback, setBannerFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
@@ -508,7 +510,7 @@ export default function App() {
       });
     };
 
-    const interval = setInterval(() => {
+    const runTickCheck = () => {
       const now = Date.now();
       const tab = activeTabRef.current;
       const hasShortCountdown = armedAlarms.some((a) => a.triggerAtMs - now <= 3600_000);
@@ -536,9 +538,23 @@ export default function App() {
           }
         }
       }
-    }, 1000);
+    };
 
-    return () => clearInterval(interval);
+    const stopTicker = createBackgroundTicker(runTickCheck, 1000);
+    const handleWakeEvent = () => {
+      if (document.visibilityState === 'visible') {
+        setClockNowMs(Date.now());
+        runTickCheck();
+      }
+    };
+    document.addEventListener('visibilitychange', handleWakeEvent);
+    window.addEventListener('online', handleWakeEvent);
+
+    return () => {
+      stopTicker();
+      document.removeEventListener('visibilitychange', handleWakeEvent);
+      window.removeEventListener('online', handleWakeEvent);
+    };
   }, [
     armedAlarms,
     store.profile.autoNotifyEnabled,
@@ -549,14 +565,75 @@ export default function App() {
     markQuickTimerFired,
   ]);
 
-  // Background poll every 10s when alarms are active to reconcile server-dispatched alerts
+  // Live SSE keep-alive stream: keeps Cloud Run server CPU awake while alarms are armed & pushes instant dispatches
+  useEffect(() => {
+    const hasBot = telegramStatus.configured || Boolean(store.profile.telegramBotToken.trim());
+    const hasChat = Boolean(store.profile.telegramChatId.trim()) || telegramStatus.hasDefaultChatId;
+    if (
+      typeof EventSource === 'undefined' ||
+      !store.profile.autoNotifyEnabled ||
+      !hasBot ||
+      !hasChat ||
+      armedAlarms.length === 0
+    ) {
+      setLiveStreamConnected(false);
+      return;
+    }
+
+    const es = new EventSource('/api/telegram/stream');
+    es.onopen = () => setLiveStreamConnected(true);
+    es.onerror = () => setLiveStreamConnected(false);
+    es.addEventListener('sync', (event) => {
+      setLiveStreamConnected(true);
+      try {
+        const payload = JSON.parse((event as MessageEvent).data) as {
+          scheduledCount?: number;
+          scheduledIds?: string[];
+          recentDispatches?: TelegramDispatchEvent[];
+          lastCronPingAt?: string | null;
+        };
+        setTelegramStatus((prev) => ({
+          ...prev,
+          scheduledCount:
+            typeof payload.scheduledCount === 'number'
+              ? payload.scheduledCount
+              : prev.scheduledCount,
+          scheduledIds: Array.isArray(payload.scheduledIds)
+            ? payload.scheduledIds
+            : prev.scheduledIds,
+          lastCronPingAt:
+            payload.lastCronPingAt !== undefined ? payload.lastCronPingAt : prev.lastCronPingAt,
+        }));
+        if (payload.recentDispatches && payload.recentDispatches.length > 0) {
+          void reconcileServerDispatches(payload.recentDispatches);
+        }
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    });
+
+    return () => {
+      setLiveStreamConnected(false);
+      es.close();
+    };
+  }, [
+    telegramStatus.configured,
+    telegramStatus.hasDefaultChatId,
+    store.profile.autoNotifyEnabled,
+    store.profile.telegramBotToken,
+    store.profile.telegramChatId,
+    armedAlarms.length,
+    reconcileServerDispatches,
+  ]);
+
+  // Fallback background poll every 20s when alarms are active (if SSE is temporarily interrupted)
   useEffect(() => {
     if (!telegramStatus.configured || !store.profile.autoNotifyEnabled || armedAlarms.length === 0) {
       return;
     }
     const timer = setInterval(() => {
       void refreshTelegramStatus();
-    }, 10_000);
+    }, 20_000);
     return () => clearInterval(timer);
   }, [
     telegramStatus.configured,
@@ -1179,6 +1256,7 @@ export default function App() {
           <TelegramView
             profile={store.profile}
             serverStatus={telegramStatus}
+            liveStreamConnected={liveStreamConnected}
             statusError={telegramStatusError}
             logs={store.logs}
             armedAlarms={armedAlarms}

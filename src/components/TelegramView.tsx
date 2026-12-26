@@ -2,10 +2,13 @@ import { useEffect, useState, type FormEvent } from 'react';
 import {
   AlarmClock,
   Bell,
+  Check,
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   KeyRound,
+  Radio,
   RefreshCw,
   Search,
   Send,
@@ -44,6 +47,7 @@ export interface ArmedAlarmViewItem {
 interface TelegramViewProps {
   profile: UserProfile;
   serverStatus: TelegramServerStatus;
+  liveStreamConnected?: boolean;
   statusError?: string | null;
   logs: NotificationLog[];
   armedAlarms: ArmedAlarmViewItem[];
@@ -85,6 +89,7 @@ const QUICK_TIMER_PRESETS = [
 export function TelegramView({
   profile,
   serverStatus,
+  liveStreamConnected = false,
   statusError,
   logs,
   armedAlarms,
@@ -103,6 +108,10 @@ export function TelegramView({
 
   // Unified Bot Token + Chat ID + Alarm preferences state
   const [botTokenInput, setBotTokenInput] = useState(profile.telegramBotToken);
+  const [cronPath, setCronPath] = useState<string>('');
+  const [cronCopied, setCronCopied] = useState(false);
+  const [cronTestMsg, setCronTestMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [testingCron, setTestingCron] = useState(false);
   const [showToken, setShowToken] = useState(false);
   const [chatIdInput, setChatIdInput] = useState(profile.telegramChatId);
   const [minutesBefore, setMinutesBefore] = useState(profile.reminderMinutesBefore);
@@ -371,6 +380,63 @@ export function TelegramView({
         ? `Temporizador "${label}" armado. Alerta programada en Telegram al llegar a 00:00.`
         : `Temporizador "${label}" iniciado. Conecta tu bot y Chat ID en Configuración para recibir el aviso en Telegram.`,
     });
+  }
+
+  useEffect(() => {
+    void telegramApiFetch<{ ok?: boolean; cronPath?: string }>('/api/telegram/cron-config', {
+      method: 'POST',
+      body: {},
+    }).then((res) => {
+      if (res.ok && res.data?.cronPath) {
+        setCronPath(res.data.cronPath);
+      }
+    });
+  }, []);
+
+  const fullCronUrl =
+    cronPath && typeof window !== 'undefined' ? `${window.location.origin}${cronPath}` : '';
+
+  async function handleCopyCronUrl() {
+    if (!fullCronUrl) return;
+    try {
+      await navigator.clipboard.writeText(fullCronUrl);
+      setCronCopied(true);
+      setTimeout(() => setCronCopied(false), 2500);
+    } catch {
+      setCronTestMsg({
+        type: 'err',
+        text: 'No se pudo copiar automáticamente. Selecciona la URL manualmente.',
+      });
+    }
+  }
+
+  async function handleTestCronPing() {
+    if (!cronPath) return;
+    setTestingCron(true);
+    setCronTestMsg(null);
+    try {
+      const res = await telegramApiFetch<{
+        ok?: boolean;
+        dispatchedNow?: number;
+        scheduledCount?: number;
+        botConfigured?: boolean;
+        error?: string;
+      }>(cronPath, { method: 'GET' });
+      if (!res.ok || !res.data?.ok) {
+        setCronTestMsg({
+          type: 'err',
+          text: res.error || res.data?.error || 'No se pudo ejecutar el despertar automático.',
+        });
+      } else {
+        setCronTestMsg({
+          type: 'ok',
+          text: `Despertar verificado: ${res.data.dispatchedNow ?? 0} enviadas ahora · ${res.data.scheduledCount ?? 0} en cola.`,
+        });
+        await onRefreshStatus();
+      }
+    } finally {
+      setTestingCron(false);
+    }
   }
 
   const tabs: { id: TelegramSection; label: string; shortLabel: string }[] = [
@@ -831,14 +897,22 @@ export function TelegramView({
             <GothicCornerFiligree position="tl" tone="gold" />
             <GothicCornerFiligree position="tr" tone="gold" />
 
-            <div className="flex items-center justify-between gap-3 pb-3 border-b border-[#C8A253]/25">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#C8A253]/25">
               <h3 className="inline-flex items-center gap-2 font-gothic text-base font-bold tracking-[0.1em] text-[#F2E6CE] uppercase">
                 <AlarmClock className="w-4 h-4 text-[#E6C67A]" />
                 Reloj de Alarmas Activas
               </h3>
-              <span className="font-mono tabular-nums text-xs text-[#A99F8C]">
-                {armedAlarms.length} armada{armedAlarms.length === 1 ? '' : 's'}
-              </span>
+              <div className="flex items-center gap-3 font-mono tabular-nums text-xs">
+                {liveStreamConnected && (
+                  <span className="inline-flex items-center gap-1.5 text-[#7CC8FF]">
+                    <Radio className="w-3.5 h-3.5" />
+                    Enlace vivo activo
+                  </span>
+                )}
+                <span className="text-[#A99F8C]">
+                  {armedAlarms.length} armada{armedAlarms.length === 1 ? '' : 's'}
+                </span>
+              </div>
             </div>
 
             {armedAlarms.length === 0 ? (
@@ -925,6 +999,73 @@ export function TelegramView({
                 })}
               </div>
             )}
+          </section>
+
+          {/* Closed-App Background Delivery Card (External 1-Min Cron Wake-Up) */}
+          <section
+            aria-label="Envío automático con la app cerrada"
+            className="gothic-stone-panel relative border border-[#3B82C4]/60 p-5 sm:p-6 space-y-3.5"
+          >
+            <GothicCornerFiligree position="tl" tone="silver" />
+            <GothicCornerFiligree position="tr" tone="silver" />
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#3B82C4]/25">
+              <h3 className="inline-flex items-center gap-2 font-gothic text-sm sm:text-base font-bold tracking-[0.08em] text-[#F2E6CE] uppercase">
+                <Radio className="w-4 h-4 text-[#7CC8FF]" />
+                Envío con la app cerrada (Cron automático)
+              </h3>
+              {serverStatus.lastCronPingAt && (
+                <span className="text-[11px] font-mono text-[#7CC8FF]">
+                  Último pulso: {formatSpanishDateTime(serverStatus.lastCronPingAt)}
+                </span>
+              )}
+            </div>
+
+            <p className="text-xs sm:text-sm text-[#C7BDA9] leading-relaxed">
+              Mientras mantengas la pestaña abierta (incluso en segundo plano), el enlace vivo despierta al servidor al instante. Si cierras el navegador o bloqueas el celular, el servidor en la nube se suspende; para recibir alertas puntuales incluso con la app cerrada, pega esta URL personal en un servicio gratuito como <strong className="text-[#F2E6CE]">cron-job.org</strong> cada <strong className="text-[#E6C67A]">1 minuto</strong>:
+            </p>
+
+            {cronTestMsg && (
+              <div
+                role="status"
+                className={`p-2.5 text-xs font-mono border ${
+                  cronTestMsg.type === 'ok'
+                    ? 'bg-[#102536] border-[#3B82C4] text-[#D8ECFF]'
+                    : 'bg-[#3A1118] border-[#9E1B24] text-[#F8C6CB]'
+                }`}
+              >
+                {cronTestMsg.text}
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                readOnly
+                aria-label="URL de despertar automático por Cron"
+                value={fullCronUrl || 'Generando URL de despertar...'}
+                onFocus={(e) => e.currentTarget.select()}
+                className="flex-1 px-3 py-2 bg-[#090C14] border border-[#313B52] text-[#D8ECFF] font-mono text-xs focus:outline-none focus:border-[#7CC8FF]"
+              />
+              <button
+                type="button"
+                onClick={() => void handleCopyCronUrl()}
+                disabled={!fullCronUrl}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-mono font-semibold border border-[#C8A253] bg-[#1A2233] hover:bg-[#243047] text-[#F2E6CE] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                {cronCopied ? <Check className="w-3.5 h-3.5 text-[#7CC8FF]" /> : <Copy className="w-3.5 h-3.5" />}
+                {cronCopied ? 'Copiada' : 'Copiar URL'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleTestCronPing()}
+                disabled={!cronPath || testingCron}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-mono font-semibold border border-[#3B82C4] bg-[#122847] hover:bg-[#1B3B66] text-[#D8ECFF] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${testingCron ? 'animate-spin' : ''}`} />
+                {testingCron ? 'Probando...' : 'Probar despertar'}
+              </button>
+            </div>
           </section>
         </div>
       )}

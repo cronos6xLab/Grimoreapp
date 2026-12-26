@@ -1,4 +1,8 @@
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const TELEGRAM_TOKEN_REGEX = /^\d{5,16}:[A-Za-z0-9_-]{20,80}$/;
 const TELEGRAM_CHAT_ID_REGEX = /^-?[0-9]{5,20}$/;
@@ -35,12 +39,19 @@ export interface TelegramAppOptions {
   nowImpl?: () => number;
   envBotToken?: () => string | undefined;
   envChatId?: () => string | undefined;
+  envCronSecret?: () => string | undefined;
+  /** Path for local runtime persistence across restarts; pass null to disable disk I/O in tests */
+  stateFilePath?: string | null;
+  /** Enable exact internal setTimeout scheduling (defaults to true) */
+  enableInternalTimer?: boolean;
 }
 
 export interface TelegramAppBundle {
   app: Express;
   processDueScheduledReminders: () => Promise<number>;
   getScheduledCount: () => number;
+  getCronSecret: () => string;
+  dispose: () => void;
 }
 
 function stripEnvValue(raw?: string): string {
@@ -66,20 +77,182 @@ function maskChatId(chatId: string): string {
 }
 
 const MAX_REMINDERS_PER_QUEUE = 100;
+const MAX_SSE_CLIENTS = 10;
+const SSE_MAX_LIFETIME_MS = 4 * 60_000;
+const DEFAULT_STATE_FILE = path.join(
+  os.tmpdir(),
+  'nocturne-grimoire-private',
+  'scheduler-state.json'
+);
+
+interface PersistedSchedulerState {
+  cronSecret?: string;
+  sessionBotToken?: string | null;
+  scheduledReminders?: ScheduledReminder[];
+  lastCronPingAt?: string | null;
+}
+
+function timingSafeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramAppBundle {
   const fetchFn = options?.fetchImpl ?? fetch;
   const nowFn = options?.nowImpl ?? (() => Date.now());
   const readEnvBotToken = options?.envBotToken ?? (() => process.env.TELEGRAM_BOT_TOKEN);
   const readEnvChatId = options?.envChatId ?? (() => process.env.TELEGRAM_CHAT_ID);
+  const readEnvCronSecret = options?.envCronSecret ?? (() => process.env.TELEGRAM_CRON_SECRET);
+  const stateFilePath =
+    options && 'stateFilePath' in options ? options.stateFilePath : DEFAULT_STATE_FILE;
+  const enableInternalTimer = options?.enableInternalTimer ?? true;
 
-  // Per-instance in-memory state (never echoed to clients or persisted to server files)
+  // Per-instance runtime state (never echoed to clients)
   let sessionBotToken: string | null = null;
   let cachedIdentity: { tokenFingerprint: string; identity: BotIdentity } | null = null;
+  let cronSecret: string = '';
+  let lastCronPingAt: string | null = null;
   const scheduledReminders = new Map<string, ScheduledReminder>();
   const dispatchedReminders = new Map<string, DispatchedReminder>();
   const acknowledgedTriggers = new Map<string, number>();
   const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+  const sseClients = new Set<Response>();
+  let nextTimerHandle: ReturnType<typeof setTimeout> | null = null;
+  let processingInFlight: Promise<number> | null = null;
+
+  function loadPersistedState(): void {
+    const envSecret = stripEnvValue(readEnvCronSecret());
+    if (stateFilePath) {
+      try {
+        if (fs.existsSync(stateFilePath)) {
+          const raw = fs.readFileSync(stateFilePath, 'utf8');
+          const parsed = JSON.parse(raw) as PersistedSchedulerState;
+          if (typeof parsed.cronSecret === 'string' && parsed.cronSecret.length >= 16) {
+            cronSecret = parsed.cronSecret;
+          }
+          if (
+            typeof parsed.sessionBotToken === 'string' &&
+            TELEGRAM_TOKEN_REGEX.test(parsed.sessionBotToken)
+          ) {
+            sessionBotToken = parsed.sessionBotToken;
+          }
+          if (typeof parsed.lastCronPingAt === 'string') {
+            lastCronPingAt = parsed.lastCronPingAt;
+          }
+          if (Array.isArray(parsed.scheduledReminders)) {
+            const cutoff = nowFn() - 60 * 60_000;
+            for (const item of parsed.scheduledReminders.slice(0, MAX_REMINDERS_PER_QUEUE)) {
+              if (
+                item &&
+                typeof item.taskId === 'string' &&
+                TASK_ID_REGEX.test(item.taskId) &&
+                typeof item.chatId === 'string' &&
+                TELEGRAM_CHAT_ID_REGEX.test(item.chatId) &&
+                typeof item.message === 'string' &&
+                item.message.trim() &&
+                typeof item.triggerAtMs === 'number' &&
+                Number.isFinite(item.triggerAtMs) &&
+                item.triggerAtMs >= cutoff &&
+                !item.sent
+              ) {
+                scheduledReminders.set(item.taskId, {
+                  taskId: item.taskId,
+                  taskTitle:
+                    typeof item.taskTitle === 'string'
+                      ? item.taskTitle.slice(0, 120)
+                      : 'Alarma programada',
+                  chatId: item.chatId,
+                  triggerAtMs: item.triggerAtMs,
+                  message: item.message.slice(0, 2000),
+                  sent: false,
+                  attempts: typeof item.attempts === 'number' ? item.attempts : 0,
+                });
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore corrupted or inaccessible local state file
+      }
+    }
+    if (envSecret && envSecret.length >= 16) {
+      cronSecret = envSecret;
+    } else if (!cronSecret) {
+      cronSecret = crypto.randomBytes(24).toString('hex');
+      persistState();
+    }
+  }
+
+  function persistState(): void {
+    if (!stateFilePath) return;
+    try {
+      const dir = path.dirname(stateFilePath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const payload: PersistedSchedulerState = {
+        cronSecret,
+        sessionBotToken,
+        lastCronPingAt,
+        scheduledReminders: Array.from(scheduledReminders.values()).filter((r) => !r.sent),
+      };
+      const tmpPath = `${stateFilePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload), { mode: 0o600 });
+      fs.renameSync(tmpPath, stateFilePath);
+    } catch {
+      // Ignore read-only filesystem errors (e.g., serverless environments)
+    }
+  }
+
+  function broadcastSseSync(): void {
+    if (sseClients.size === 0) return;
+    const activeEntries = Array.from(scheduledReminders.values()).filter((r) => !r.sent);
+    const data = JSON.stringify({
+      scheduledCount: activeEntries.length,
+      scheduledIds: activeEntries.map((r) => r.taskId),
+      recentDispatches: getRecentDispatches(),
+      lastCronPingAt,
+    });
+    const frame = `event: sync\ndata: ${data}\n\n`;
+    for (const client of Array.from(sseClients)) {
+      try {
+        client.write(frame);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  }
+
+  function armNextServerTimer(): void {
+    if (!enableInternalTimer) return;
+    if (nextTimerHandle) {
+      clearTimeout(nextTimerHandle);
+      nextTimerHandle = null;
+    }
+
+    let earliestMs = Number.POSITIVE_INFINITY;
+    for (const item of scheduledReminders.values()) {
+      if (!item.sent && item.triggerAtMs < earliestMs) {
+        earliestMs = item.triggerAtMs;
+      }
+    }
+    if (!Number.isFinite(earliestMs)) return;
+
+    const rawDelay = Math.max(0, earliestMs - nowFn());
+    // Cap chunk at 60s so clock jumps or long sleeps still re-check cleanly
+    const delayMs = Math.min(rawDelay, 60_000);
+    nextTimerHandle = setTimeout(() => {
+      nextTimerHandle = null;
+      void processDueScheduledReminders().finally(() => {
+        armNextServerTimer();
+      });
+    }, delayMs);
+    if (typeof nextTimerHandle.unref === 'function') {
+      nextTimerHandle.unref();
+    }
+  }
+
+  loadPersistedState();
 
   function pruneDispatchCaches() {
     const cutoff = nowFn() - 24 * 3600_000;
@@ -133,6 +306,7 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
     if (sessionBotToken !== normalized) {
       sessionBotToken = normalized;
       cachedIdentity = null;
+      persistState();
     }
   }
 
@@ -205,11 +379,12 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
     return identity;
   }
 
-  async function processDueScheduledReminders(): Promise<number> {
+  async function runDueReminderPass(): Promise<number> {
     const { token } = getActiveBotToken();
     if (!token) return 0;
 
     let dispatchedNow = 0;
+    let queueChanged = false;
     const now = nowFn();
     for (const [taskId, item] of scheduledReminders.entries()) {
       if (item.sent) continue;
@@ -239,10 +414,12 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
         scheduledReminders.delete(taskId);
         pruneDispatchCaches();
         dispatchedNow += 1;
+        queueChanged = true;
       } else if (item.attempts < 2) {
         // Retry once after 30 seconds for transient glitches
         item.sent = false;
         item.triggerAtMs = now + 30_000;
+        queueChanged = true;
       } else {
         dispatchedReminders.set(taskId, {
           taskId,
@@ -256,10 +433,29 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
         });
         scheduledReminders.delete(taskId);
         pruneDispatchCaches();
+        queueChanged = true;
       }
     }
+    if (queueChanged) {
+      persistState();
+      broadcastSseSync();
+    }
+    armNextServerTimer();
     return dispatchedNow;
   }
+
+  async function processDueScheduledReminders(): Promise<number> {
+    if (processingInFlight) {
+      return processingInFlight;
+    }
+    processingInFlight = runDueReminderPass().finally(() => {
+      processingInFlight = null;
+    });
+    return processingInFlight;
+  }
+
+  // Arm initial timer for any persisted reminders recovered at boot
+  armNextServerTimer();
 
   function createRateLimiter(maxRequests: number, windowMs: number) {
     return (req: Request, res: Response, next: NextFunction) => {
@@ -390,6 +586,7 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
         scheduledCount: activeEntries.length,
         scheduledIds: activeEntries.map((r) => r.taskId),
         recentDispatches,
+        lastCronPingAt,
         configHint: envInvalidFormat
           ? 'La variable TELEGRAM_BOT_TOKEN tiene formato inválido. Registra tu token directamente abajo.'
           : 'Registra tu token de @BotFather y tu Chat ID abajo para activar las alarmas y temporizadores en Telegram.',
@@ -408,6 +605,7 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
       scheduledCount: activeEntries.length,
       scheduledIds: activeEntries.map((r) => r.taskId),
       recentDispatches,
+      lastCronPingAt,
       configHint: identity
         ? null
         : 'Telegram rechazó el token registrado o no respondió. Verifica el token en @BotFather.',
@@ -449,6 +647,8 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
           firstName: check.result.first_name ?? null,
         },
       };
+      persistState();
+      armNextServerTimer();
 
       res.json({
         ok: true,
@@ -468,6 +668,12 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
       scheduledReminders.clear();
       dispatchedReminders.clear();
       acknowledgedTriggers.clear();
+      if (nextTimerHandle) {
+        clearTimeout(nextTimerHandle);
+        nextTimerHandle = null;
+      }
+      persistState();
+      broadcastSseSync();
       res.json({ ok: true });
     }
   );
@@ -481,8 +687,8 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
       const items = Array.isArray(req.body?.reminders) ? req.body.reminders : [];
       const fallbackChatId = stripEnvValue(readEnvChatId());
       const now = nowFn();
-      // 10 min past grace window avoids flooding ancient overdue tasks while firing just-due alarms
-      const minTriggerMs = now - 10 * 60_000;
+      // 60 min past grace window avoids flooding ancient overdue tasks while delivering missed alarms cleanly
+      const minTriggerMs = now - 60 * 60_000;
       const maxTriggerMs = now + 730 * 24 * 3600_000;
 
       const activeIds = new Set<string>();
@@ -560,7 +766,9 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
         }
       }
 
+      persistState();
       await processDueScheduledReminders();
+      armNextServerTimer();
       const remainingEntries = Array.from(scheduledReminders.values()).filter((r) => !r.sent);
       res.json({
         ok: true,
@@ -619,10 +827,124 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
       const taskId = String(req.params.taskId || '').trim();
       if (TASK_ID_REGEX.test(taskId)) {
         scheduledReminders.delete(taskId);
+        persistState();
+        armNextServerTimer();
       }
       res.json({ ok: true });
     }
   );
+
+  // Live SSE keep-alive & push stream: keeps Cloud Run CPU active while alarms are armed in an open/background tab
+  app.get('/api/telegram/stream', (req: Request, res: Response) => {
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      res.status(429).json({ ok: false, error: 'Demasiadas conexiones activas.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    sseClients.add(res);
+    const sendSnapshot = () => {
+      const activeEntries = Array.from(scheduledReminders.values()).filter((r) => !r.sent);
+      res.write(
+        `event: sync\ndata: ${JSON.stringify({
+          scheduledCount: activeEntries.length,
+          scheduledIds: activeEntries.map((r) => r.taskId),
+          recentDispatches: getRecentDispatches(),
+          lastCronPingAt,
+        })}\n\n`
+      );
+    };
+
+    sendSnapshot();
+    void processDueScheduledReminders();
+
+    const heartbeatTimer = setInterval(() => {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        cleanup();
+      }
+    }, 15_000);
+
+    const tickTimer = setInterval(() => {
+      void processDueScheduledReminders();
+    }, 1_000);
+
+    const maxAgeTimer = setTimeout(() => {
+      cleanup();
+      try {
+        res.end();
+      } catch {
+        // Ignore already-closed socket
+      }
+    }, SSE_MAX_LIFETIME_MS);
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearInterval(heartbeatTimer);
+      clearInterval(tickTimer);
+      clearTimeout(maxAgeTimer);
+      sseClients.delete(res);
+    };
+
+    req.on('close', cleanup);
+    req.on('error', cleanup);
+  });
+
+  // Same-origin endpoint to retrieve the personal Cron wake-up URL for closed-app notifications
+  app.post(
+    '/api/telegram/cron-config',
+    verifyMutationOrigin,
+    scheduleLimiter,
+    (_req: Request, res: Response) => {
+      res.json({
+        ok: true,
+        cronKey: cronSecret,
+        cronPath: `/api/telegram/cron?key=${encodeURIComponent(cronSecret)}`,
+        lastCronPingAt,
+      });
+    }
+  );
+
+  // External Cron wake-up endpoint (e.g. cron-job.org every 1 min) so Cloud Run wakes and delivers due Telegram alarms even when the app is completely closed
+  const handleCronWake = async (req: Request, res: Response) => {
+    const queryKey = typeof req.query.key === 'string' ? req.query.key.trim() : '';
+    const authHeader = req.get('authorization') || '';
+    const bearerKey = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const providedKey = queryKey || bearerKey;
+
+    if (!providedKey || !cronSecret || !timingSafeEquals(providedKey, cronSecret)) {
+      res.status(401).json({
+        ok: false,
+        error: 'Clave de cron inválida o ausente.',
+      });
+      return;
+    }
+
+    lastCronPingAt = new Date(nowFn()).toISOString();
+    const dispatchedNow = await processDueScheduledReminders();
+    persistState();
+    const remainingEntries = Array.from(scheduledReminders.values()).filter((r) => !r.sent);
+    const { token } = getActiveBotToken();
+
+    res.json({
+      ok: true,
+      dispatchedNow,
+      scheduledCount: remainingEntries.length,
+      botConfigured: Boolean(token),
+      checkedAt: lastCronPingAt,
+    });
+  };
+
+  app.get('/api/telegram/cron', strictTelegramLimiter, handleCronWake);
+  app.post('/api/telegram/cron', strictTelegramLimiter, handleCronWake);
 
   app.post(
     '/api/telegram/detect-chat',
@@ -786,6 +1108,21 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
     processDueScheduledReminders,
     getScheduledCount: () =>
       Array.from(scheduledReminders.values()).filter((r) => !r.sent).length,
+    getCronSecret: () => cronSecret,
+    dispose: () => {
+      if (nextTimerHandle) {
+        clearTimeout(nextTimerHandle);
+        nextTimerHandle = null;
+      }
+      for (const client of Array.from(sseClients)) {
+        try {
+          client.end();
+        } catch {
+          // Ignore close errors
+        }
+      }
+      sseClients.clear();
+    },
   };
 }
 

@@ -114,6 +114,7 @@ export interface TelegramServerStatus {
   scheduledCount?: number;
   scheduledIds?: string[];
   recentDispatches?: TelegramDispatchEvent[];
+  lastCronPingAt?: string | null;
   configHint?: string | null;
 }
 

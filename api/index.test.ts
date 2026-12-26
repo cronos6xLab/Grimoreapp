@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createTelegramAppBundle } from './index';
 
@@ -71,6 +74,8 @@ async function withTestServer(
     nowImpl: () => fakeNow,
     envBotToken: () => '',
     envChatId: () => '',
+    stateFilePath: null,
+    enableInternalTimer: false,
   });
 
   const server = http.createServer(bundle.app);
@@ -89,6 +94,7 @@ async function withTestServer(
       processDue: bundle.processDueScheduledReminders,
     });
   } finally {
+    bundle.dispose();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
@@ -234,4 +240,187 @@ test('server transparently re-hydrates saved botToken after cold restart', async
     assert.equal(sched.status, 200);
     assert.equal(calls.filter((c) => c.method === 'sendMessage').length, 1);
   });
+});
+
+test('cron wake-up endpoint enforces secret key and dispatches due alarms while app is closed', async () => {
+  await withTestServer(async ({ baseUrl, calls, advanceClock, getNow }) => {
+    // 1. Register token & schedule reminder for +30s
+    await apiReq(baseUrl, '/api/telegram/schedule', 'POST', {
+      botToken: TEST_TOKEN,
+      reminders: [
+        {
+          taskId: 'task_closed_app',
+          taskTitle: 'Alarma con app cerrada',
+          chatId: TEST_CHAT_ID,
+          triggerAtMs: getNow() + 30_000,
+          message: 'NOCTURNE GRIMOIRE — Alarma con app cerrada',
+        },
+      ],
+    });
+
+    // 2. Fetch cron config (same-origin header required)
+    const cronBlocked = await apiReq(baseUrl, '/api/telegram/cron-config', 'POST', {}, false);
+    assert.equal(cronBlocked.status, 403);
+    const cronCfg = await apiReq(baseUrl, '/api/telegram/cron-config', 'POST', {});
+    assert.equal(cronCfg.status, 200);
+    const cronPath = String(cronCfg.json.cronPath || '');
+    assert.match(cronPath, /^\/api\/telegram\/cron\?key=/);
+
+    // 3. Invalid/missing cron key must be rejected with 401
+    const badCron = await apiReq(baseUrl, '/api/telegram/cron?key=wrong_secret_value');
+    assert.equal(badCron.status, 401);
+
+    // 4. Advance clock past due time -> external cron GET wakes server and delivers notification
+    advanceClock(35_000);
+    const wakeRes = await apiReq(baseUrl, cronPath, 'GET');
+    assert.equal(wakeRes.status, 200);
+    assert.equal(wakeRes.json.ok, true);
+    assert.equal(wakeRes.json.dispatchedNow, 1);
+    assert.equal(wakeRes.json.scheduledCount, 0);
+    assert.equal(calls.filter((c) => c.method === 'sendMessage').length, 1);
+
+    // 5. Subsequent cron ping does not duplicate delivery
+    const wakeAgain = await apiReq(baseUrl, cronPath, 'GET');
+    assert.equal(wakeAgain.status, 200);
+    assert.equal(wakeAgain.json.dispatchedNow, 0);
+    assert.equal(calls.filter((c) => c.method === 'sendMessage').length, 1);
+  });
+});
+
+test('internal server setTimeout fires exact alarm autonomously without any client poll', async () => {
+  const sentMessages: string[] = [];
+  const mockFetch: typeof fetch = async (input, init) => {
+    const urlStr = String(input);
+    if (urlStr.endsWith('/sendMessage')) {
+      const body = JSON.parse(String(init?.body || '{}')) as { text?: string };
+      sentMessages.push(body.text || '');
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 901 } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true, result: { username: 'AutoBot', first_name: 'Auto' } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  const bundle = createTelegramAppBundle({
+    fetchImpl: mockFetch,
+    envBotToken: () => '',
+    envChatId: () => '',
+    stateFilePath: null,
+    enableInternalTimer: true,
+  });
+
+  const server = http.createServer(bundle.app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const res = await apiReq(baseUrl, '/api/telegram/schedule', 'POST', {
+      botToken: TEST_TOKEN,
+      reminders: [
+        {
+          taskId: 'timer_autonomous',
+          taskTitle: 'Disparo autónomo',
+          chatId: TEST_CHAT_ID,
+          triggerAtMs: Date.now() + 120,
+          message: 'Disparo autónomo exacto',
+        },
+      ],
+    });
+    assert.equal(res.status, 200);
+    assert.equal(sentMessages.length, 0);
+
+    // Wait 300ms WITHOUT calling /tick or /status — server timer must fire on its own
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0], 'Disparo autónomo exacto');
+    assert.equal(bundle.getScheduledCount(), 0);
+  } finally {
+    bundle.dispose();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('persisted local queue survives server restart and fires via cron wake-up', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'grimoire-test-'));
+  const statePath = path.join(tmpDir, 'scheduler.json');
+  let fakeNow = Date.parse('2026-12-25T20:00:00.000Z');
+  const sentMessages: string[] = [];
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    if (String(input).endsWith('/sendMessage')) {
+      const body = JSON.parse(String(init?.body || '{}')) as { text?: string };
+      sentMessages.push(body.text || '');
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 955 } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true, result: { username: 'PersistBot', first_name: 'Persist' } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  let savedCronSecret = '';
+  try {
+    // Boot #1: schedule reminder for +5 min, then shut down server
+    const bundle1 = createTelegramAppBundle({
+      fetchImpl: mockFetch,
+      nowImpl: () => fakeNow,
+      envBotToken: () => '',
+      envChatId: () => '',
+      stateFilePath: statePath,
+      enableInternalTimer: false,
+    });
+    savedCronSecret = bundle1.getCronSecret();
+    const server1 = http.createServer(bundle1.app);
+    await new Promise<void>((resolve) => server1.listen(0, '127.0.0.1', resolve));
+    const base1 = `http://127.0.0.1:${(server1.address() as AddressInfo).port}`;
+
+    await apiReq(base1, '/api/telegram/schedule', 'POST', {
+      botToken: TEST_TOKEN,
+      reminders: [
+        {
+          taskId: 'task_survives_restart',
+          taskTitle: 'Sobrevive reinicio',
+          chatId: TEST_CHAT_ID,
+          triggerAtMs: fakeNow + 5 * 60_000,
+          message: 'Alarma tras reinicio sin abrir la app',
+        },
+      ],
+    });
+    bundle1.dispose();
+    await new Promise<void>((resolve) => server1.close(() => resolve()));
+
+    // Boot #2: advance 6 minutes (app never reopened!) and call /api/telegram/cron
+    fakeNow += 6 * 60_000;
+    const bundle2 = createTelegramAppBundle({
+      fetchImpl: mockFetch,
+      nowImpl: () => fakeNow,
+      envBotToken: () => '',
+      envChatId: () => '',
+      stateFilePath: statePath,
+      enableInternalTimer: false,
+    });
+    assert.equal(bundle2.getCronSecret(), savedCronSecret);
+    const server2 = http.createServer(bundle2.app);
+    await new Promise<void>((resolve) => server2.listen(0, '127.0.0.1', resolve));
+    const base2 = `http://127.0.0.1:${(server2.address() as AddressInfo).port}`;
+
+    const wake = await apiReq(base2, `/api/telegram/cron?key=${encodeURIComponent(savedCronSecret)}`, 'GET');
+    assert.equal(wake.status, 200);
+    assert.equal(wake.json.dispatchedNow, 1);
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0], 'Alarma tras reinicio sin abrir la app');
+
+    bundle2.dispose();
+    await new Promise<void>((resolve) => server2.close(() => resolve()));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
