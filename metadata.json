@@ -1,0 +1,8 @@
+{
+  "name": "Grimoire app",
+  "description": "Grimorio gótico de tareas y recordatorios inspirado en Castlevania, con categorías heráldicas, mapa del castillo y alertas por bot de Telegram.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
