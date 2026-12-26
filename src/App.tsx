@@ -57,6 +57,9 @@ const EMPTY_TELEGRAM_STATUS: TelegramServerStatus = {
   defaultChatIdMasked: null,
   scheduledCount: 0,
   scheduledIds: [],
+  cloudScheduledIds: [],
+  qstashConfigured: false,
+  qstashRegionUrl: null,
 };
 
 export default function App() {
@@ -92,6 +95,7 @@ export default function App() {
   const lastSchedulePayloadRef = useRef<string>('');
   const lastTickTriggeredAtRef = useRef<number>(0);
   const autoRehydratedTokenRef = useRef<string>('');
+  const autoRehydratedQStashRef = useRef<string>('');
 
   const tasksRef = useRef(store.tasks);
   tasksRef.current = store.tasks;
@@ -101,6 +105,10 @@ export default function App() {
   soundEnabledRef.current = store.profile.soundAlertsEnabled;
   const savedBotTokenRef = useRef(store.profile.telegramBotToken);
   savedBotTokenRef.current = store.profile.telegramBotToken;
+  const savedQStashTokenRef = useRef(store.profile.qstashToken);
+  savedQStashTokenRef.current = store.profile.qstashToken;
+  const savedQStashUrlRef = useRef(store.profile.qstashUrl);
+  savedQStashUrlRef.current = store.profile.qstashUrl;
 
   const reconcileServerDispatches = useCallback(
     async (dispatches?: TelegramDispatchEvent[]) => {
@@ -171,30 +179,53 @@ export default function App() {
       return;
     }
 
-    // Automatically re-hydrate locally saved bot token into server RAM if server restarted
+    // Automatically re-hydrate locally saved bot & QStash tokens into server RAM if server restarted
     const localToken = savedBotTokenRef.current.trim();
+    const localQStash = savedQStashTokenRef.current.trim();
+    const localQStashUrl = savedQStashUrlRef.current.trim();
+    let rehydratedAny = false;
+
     if (!result.data.configured && localToken && autoRehydratedTokenRef.current !== localToken) {
       autoRehydratedTokenRef.current = localToken;
-      const relink = await telegramApiFetch<{
-        ok?: boolean;
-        botUsername?: string;
-        botFirstName?: string;
-      }>('/api/telegram/session-bot', {
+      const relink = await telegramApiFetch<{ ok?: boolean }>('/api/telegram/session-bot', {
         method: 'POST',
         body: { botToken: localToken },
       });
       if (relink.ok && relink.data?.ok) {
-        const refreshed = await telegramApiFetch<TelegramServerStatus & { error?: string }>(
-          '/api/telegram/status'
-        );
-        if (refreshed.ok && refreshed.data) {
-          setTelegramStatusError(null);
-          setTelegramStatus(refreshed.data);
-          if (refreshed.data.recentDispatches && refreshed.data.recentDispatches.length > 0) {
-            void reconcileServerDispatches(refreshed.data.recentDispatches);
-          }
-          return;
+        rehydratedAny = true;
+      }
+    }
+
+    if (
+      !result.data.qstashConfigured &&
+      localQStash &&
+      autoRehydratedQStashRef.current !== `${localQStash}|${localQStashUrl}`
+    ) {
+      autoRehydratedQStashRef.current = `${localQStash}|${localQStashUrl}`;
+      const relinkQ = await telegramApiFetch<{ ok?: boolean }>('/api/telegram/qstash', {
+        method: 'POST',
+        body: {
+          qstashToken: localQStash,
+          qstashUrl: localQStashUrl || 'auto',
+          ...(localToken ? { botToken: localToken } : {}),
+        },
+      });
+      if (relinkQ.ok && relinkQ.data?.ok) {
+        rehydratedAny = true;
+      }
+    }
+
+    if (rehydratedAny) {
+      const refreshed = await telegramApiFetch<TelegramServerStatus & { error?: string }>(
+        '/api/telegram/status'
+      );
+      if (refreshed.ok && refreshed.data) {
+        setTelegramStatusError(null);
+        setTelegramStatus(refreshed.data);
+        if (refreshed.data.recentDispatches && refreshed.data.recentDispatches.length > 0) {
+          void reconcileServerDispatches(refreshed.data.recentDispatches);
         }
+        return;
       }
     }
 
@@ -251,6 +282,10 @@ export default function App() {
     () => new Set(telegramStatus.scheduledIds ?? []),
     [telegramStatus.scheduledIds]
   );
+  const cloudScheduledSet = useMemo(
+    () => new Set(telegramStatus.cloudScheduledIds ?? []),
+    [telegramStatus.cloudScheduledIds]
+  );
 
   const armedAlarms = useMemo<ArmedAlarmViewItem[]>(() => {
     const items: ArmedAlarmViewItem[] = [];
@@ -264,6 +299,7 @@ export default function App() {
         title: timer.label,
         triggerAtMs: timer.triggerAtMs,
         syncedOnServer: serverScheduledSet.has(timer.id),
+        syncedOnCloud: cloudScheduledSet.has(timer.id),
         timer,
       });
     }
@@ -280,6 +316,7 @@ export default function App() {
         title: task.title,
         triggerAtMs,
         syncedOnServer: serverScheduledSet.has(task.id),
+        syncedOnCloud: cloudScheduledSet.has(task.id),
         task,
       });
     }
@@ -290,6 +327,7 @@ export default function App() {
     store.tasks,
     store.profile.reminderMinutesBefore,
     serverScheduledSet,
+    cloudScheduledSet,
   ]);
 
   const sendTelegramText = useCallback(
@@ -428,15 +466,24 @@ export default function App() {
             };
           });
 
-    const payloadJson = JSON.stringify({ reminders, enabled: store.profile.autoNotifyEnabled });
+    const payloadJson = JSON.stringify({
+      reminders,
+      enabled: store.profile.autoNotifyEnabled,
+      qstashConfigured: Boolean(telegramStatus.qstashConfigured),
+    });
     if (lastSchedulePayloadRef.current === payloadJson) return;
     lastSchedulePayloadRef.current = payloadJson;
 
     const effectiveToken = store.profile.telegramBotToken.trim();
+    const effectiveQStashToken = store.profile.qstashToken.trim();
+    const effectiveQStashUrl = store.profile.qstashUrl.trim();
     void telegramApiFetch<{
       ok?: boolean;
       scheduledCount?: number;
       scheduledIds?: string[];
+      cloudScheduledIds?: string[];
+      qstashConfigured?: boolean;
+      qstashRegionUrl?: string | null;
       recentDispatches?: TelegramDispatchEvent[];
       error?: string;
     }>('/api/telegram/schedule', {
@@ -444,6 +491,8 @@ export default function App() {
       body: {
         reminders,
         ...(effectiveToken ? { botToken: effectiveToken } : {}),
+        ...(effectiveQStashToken ? { qstashToken: effectiveQStashToken } : {}),
+        ...(effectiveQStashUrl ? { qstashUrl: effectiveQStashUrl } : {}),
       },
     }).then((result) => {
       if (!result.ok || !result.data) {
@@ -456,6 +505,15 @@ export default function App() {
         scheduledCount:
           typeof data.scheduledCount === 'number' ? data.scheduledCount : prev.scheduledCount,
         scheduledIds: Array.isArray(data.scheduledIds) ? data.scheduledIds : prev.scheduledIds,
+        cloudScheduledIds: Array.isArray(data.cloudScheduledIds)
+          ? data.cloudScheduledIds
+          : prev.cloudScheduledIds,
+        qstashConfigured:
+          typeof data.qstashConfigured === 'boolean'
+            ? data.qstashConfigured
+            : prev.qstashConfigured,
+        qstashRegionUrl:
+          data.qstashRegionUrl !== undefined ? data.qstashRegionUrl : prev.qstashRegionUrl,
       }));
       if (data.recentDispatches && data.recentDispatches.length > 0) {
         void reconcileServerDispatches(data.recentDispatches);
@@ -464,9 +522,12 @@ export default function App() {
   }, [
     telegramStatus.configured,
     telegramStatus.hasDefaultChatId,
+    telegramStatus.qstashConfigured,
     store.profile.autoNotifyEnabled,
     store.profile.telegramBotToken,
     store.profile.telegramChatId,
+    store.profile.qstashToken,
+    store.profile.qstashUrl,
     armedAlarms,
     categoryMap,
     reconcileServerDispatches,
@@ -484,14 +545,21 @@ export default function App() {
       if (now - lastTickTriggeredAtRef.current < 3500) return;
       lastTickTriggeredAtRef.current = now;
       const effectiveToken = savedBotTokenRef.current.trim();
+      const effectiveQStashToken = savedQStashTokenRef.current.trim();
+      const effectiveQStashUrl = savedQStashUrlRef.current.trim();
       void telegramApiFetch<{
         ok?: boolean;
         scheduledCount?: number;
         scheduledIds?: string[];
+        cloudScheduledIds?: string[];
         recentDispatches?: TelegramDispatchEvent[];
       }>('/api/telegram/tick', {
         method: 'POST',
-        body: effectiveToken ? { botToken: effectiveToken } : {},
+        body: {
+          ...(effectiveToken ? { botToken: effectiveToken } : {}),
+          ...(effectiveQStashToken ? { qstashToken: effectiveQStashToken } : {}),
+          ...(effectiveQStashUrl ? { qstashUrl: effectiveQStashUrl } : {}),
+        },
       }).then((res) => {
         if (!res.ok || !res.data) return;
         setTelegramStatus((prev) => ({
@@ -503,6 +571,9 @@ export default function App() {
           scheduledIds: Array.isArray(res.data!.scheduledIds)
             ? res.data!.scheduledIds
             : prev.scheduledIds,
+          cloudScheduledIds: Array.isArray(res.data!.cloudScheduledIds)
+            ? res.data!.cloudScheduledIds
+            : prev.cloudScheduledIds,
         }));
         if (res.data.recentDispatches && res.data.recentDispatches.length > 0) {
           void reconcileServerDispatches(res.data.recentDispatches);
@@ -589,6 +660,9 @@ export default function App() {
         const payload = JSON.parse((event as MessageEvent).data) as {
           scheduledCount?: number;
           scheduledIds?: string[];
+          cloudScheduledIds?: string[];
+          qstashConfigured?: boolean;
+          qstashRegionUrl?: string | null;
           recentDispatches?: TelegramDispatchEvent[];
           lastCronPingAt?: string | null;
         };
@@ -601,6 +675,15 @@ export default function App() {
           scheduledIds: Array.isArray(payload.scheduledIds)
             ? payload.scheduledIds
             : prev.scheduledIds,
+          cloudScheduledIds: Array.isArray(payload.cloudScheduledIds)
+            ? payload.cloudScheduledIds
+            : prev.cloudScheduledIds,
+          qstashConfigured:
+            typeof payload.qstashConfigured === 'boolean'
+              ? payload.qstashConfigured
+              : prev.qstashConfigured,
+          qstashRegionUrl:
+            payload.qstashRegionUrl !== undefined ? payload.qstashRegionUrl : prev.qstashRegionUrl,
           lastCronPingAt:
             payload.lastCronPingAt !== undefined ? payload.lastCronPingAt : prev.lastCronPingAt,
         }));
@@ -646,6 +729,26 @@ export default function App() {
     autoRehydratedTokenRef.current = '';
     store.clearSavedBotToken();
     await telegramApiFetch<{ ok?: boolean }>('/api/telegram/session-bot', {
+      method: 'DELETE',
+    });
+    lastSchedulePayloadRef.current = '';
+    await refreshTelegramStatus();
+  }, [store, refreshTelegramStatus]);
+
+  const handleSaveQStash = useCallback(
+    async (qstashToken: string, qstashUrl: string) => {
+      autoRehydratedQStashRef.current = `${qstashToken}|${qstashUrl}`;
+      store.saveQStashCredentials(qstashToken, qstashUrl);
+      lastSchedulePayloadRef.current = '';
+      await refreshTelegramStatus();
+    },
+    [store, refreshTelegramStatus]
+  );
+
+  const handleDisconnectQStash = useCallback(async () => {
+    autoRehydratedQStashRef.current = '';
+    store.clearSavedQStash();
+    await telegramApiFetch<{ ok?: boolean }>('/api/telegram/qstash', {
       method: 'DELETE',
     });
     lastSchedulePayloadRef.current = '';
@@ -1267,6 +1370,8 @@ export default function App() {
               await store.saveTelegramPreferences(prefs);
             }}
             onDisconnectBot={handleDisconnectBot}
+            onSaveQStash={handleSaveQStash}
+            onDisconnectQStash={handleDisconnectQStash}
             onSendTestMessage={handleSendTestMessage}
             onSendDailyDigest={handleSendDailyDigest}
             onStartQuickTimer={(label, durationSec) => {

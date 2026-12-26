@@ -424,3 +424,176 @@ test('persisted local queue survives server restart and fires via cron wake-up',
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Upstash QStash validates allowlisted regions, schedules directly to Telegram, cancels on edit/delete, and prevents duplicate local sends', async () => {
+  const TEST_QSTASH_TOKEN = 'eyJVc2VySUQiOiJ0ZXN0LXVzZXIiLCJQYXNzd29yZCI6InRlc3Qtc2VjcmV0LTEyMzQ1Njc4OTAifQ==';
+  let fakeNow = Date.parse('2026-12-25T21:00:00.000Z');
+  let qstashSeq = 100;
+  const telegramSends: string[] = [];
+  const qstashPublished: Array<{
+    url: string;
+    notBefore: string | null;
+    dedupId: string | null;
+    body: Record<string, unknown>;
+  }> = [];
+  const qstashCancelled: string[] = [];
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const urlStr = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    const headers = (init?.headers || {}) as Record<string, string>;
+
+    if (urlStr.startsWith('https://api.telegram.org/')) {
+      if (urlStr.endsWith('/getMe')) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { username: 'CloudBot', first_name: 'Cloud' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.endsWith('/sendMessage')) {
+        telegramSends.push(String(init?.body || ''));
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+    }
+
+    // Simulate token belonging to EU default region (US returns 401, EU returns 200)
+    if (urlStr === 'https://qstash-us-east-1.upstash.io/v2/schedules' && method === 'GET') {
+      return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
+    }
+    if (urlStr === 'https://qstash.upstash.io/v2/schedules' && method === 'GET') {
+      assert.equal(headers['Authorization'], `Bearer ${TEST_QSTASH_TOKEN}`);
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+
+    if (urlStr.startsWith('https://qstash.upstash.io/v2/publish/') && method === 'POST') {
+      assert.equal(headers['Authorization'], `Bearer ${TEST_QSTASH_TOKEN}`);
+      qstashSeq += 1;
+      const msgId = `msg_cloud_${qstashSeq}`;
+      qstashPublished.push({
+        url: urlStr,
+        notBefore: headers['Upstash-Not-Before'] ?? null,
+        dedupId: headers['Upstash-Deduplication-Id'] ?? null,
+        body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>,
+      });
+      return new Response(JSON.stringify({ messageId: msgId }), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (urlStr.startsWith('https://qstash.upstash.io/v2/messages/') && method === 'DELETE') {
+      const id = urlStr.split('/').pop() || '';
+      qstashCancelled.push(id);
+      return new Response('', { status: 200 });
+    }
+
+    return new Response(JSON.stringify({ error: `Unexpected fetch: ${method} ${urlStr}` }), {
+      status: 500,
+    });
+  };
+
+  const bundle = createTelegramAppBundle({
+    fetchImpl: mockFetch,
+    nowImpl: () => fakeNow,
+    envBotToken: () => '',
+    envChatId: () => '',
+    envQStashToken: () => '',
+    envQStashUrl: () => '',
+    stateFilePath: null,
+    enableInternalTimer: false,
+  });
+
+  const server = http.createServer(bundle.app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    // 1. SSRF protection rejects non-Upstash origins
+    const badOrigin = await apiReq(baseUrl, '/api/telegram/qstash', 'POST', {
+      qstashToken: TEST_QSTASH_TOKEN,
+      qstashUrl: 'http://169.254.169.254/latest',
+    });
+    assert.equal(badOrigin.status, 400);
+
+    // 2. Register bot token and schedule an existing local alarm (+5m) BEFORE connecting QStash
+    await apiReq(baseUrl, '/api/telegram/session-bot', 'POST', { botToken: TEST_TOKEN });
+    const firstTrigger = fakeNow + 5 * 60_000;
+    await apiReq(baseUrl, '/api/telegram/schedule', 'POST', {
+      reminders: [
+        {
+          taskId: 'task_qstash_1',
+          taskTitle: 'Alarma cerrada',
+          chatId: TEST_CHAT_ID,
+          triggerAtMs: firstTrigger,
+          message: 'Mensaje directo desde la nube',
+        },
+      ],
+    });
+    assert.equal(qstashPublished.length, 0);
+
+    // 3. Connect QStash with auto-detect -> detects EU region AND immediately upgrades existing alarm
+    const connect = await apiReq(baseUrl, '/api/telegram/qstash', 'POST', {
+      qstashToken: TEST_QSTASH_TOKEN,
+      qstashUrl: 'auto',
+    });
+    assert.equal(connect.status, 200);
+    assert.equal(connect.json.ok, true);
+    assert.equal(connect.json.regionUrl, 'https://qstash.upstash.io');
+    assert.equal(connect.json.upgradedCount, 1);
+    assert.deepEqual(connect.json.cloudScheduledIds, ['task_qstash_1']);
+    assert.equal(qstashPublished.length, 1);
+    assert.equal(
+      qstashPublished[0].url,
+      `https://qstash.upstash.io/v2/publish/https://api.telegram.org/bot${encodeURIComponent(TEST_TOKEN)}/sendMessage`
+    );
+    assert.equal(qstashPublished[0].notBefore, String(Math.floor(firstTrigger / 1000)));
+    assert.equal(qstashPublished[0].body.chat_id, TEST_CHAT_ID);
+    assert.equal(qstashPublished[0].body.text, 'Mensaje directo desde la nube');
+
+    // 4. Status never leaks QStash token
+    const statusRes = await apiReq(baseUrl, '/api/telegram/status');
+    assert.equal(statusRes.json.qstashConfigured, true);
+    assert.equal(statusRes.json.qstashRegionUrl, 'https://qstash.upstash.io');
+    assert.deepEqual(statusRes.json.cloudScheduledIds, ['task_qstash_1']);
+    assert.equal(JSON.stringify(statusRes.json).includes(TEST_QSTASH_TOKEN), false);
+
+    // 5. Rescheduling cancels old QStash message and publishes the new time
+    const secondTrigger = fakeNow + 10 * 60_000;
+    await apiReq(baseUrl, '/api/telegram/schedule', 'POST', {
+      reminders: [
+        {
+          taskId: 'task_qstash_1',
+          taskTitle: 'Alarma cerrada',
+          chatId: TEST_CHAT_ID,
+          triggerAtMs: secondTrigger,
+          message: 'Mensaje actualizado',
+        },
+      ],
+    });
+    assert.deepEqual(qstashCancelled, ['msg_cloud_101']);
+    assert.equal(qstashPublished.length, 2);
+    assert.equal(qstashPublished[1].notBefore, String(Math.floor(secondTrigger / 1000)));
+
+    // 6. Advancing past trigger time marks alarm reconciled WITHOUT double-calling Telegram locally
+    fakeNow = secondTrigger + 3_000;
+    const tickRes = await apiReq(baseUrl, '/api/telegram/tick', 'POST', {});
+    assert.equal(tickRes.status, 200);
+    assert.equal(tickRes.json.dispatchedNow, 1);
+    assert.equal(telegramSends.length, 0);
+
+    // 7. 10-second cloud test endpoint publishes directly to QStash with +10s Not-Before
+    const testRes = await apiReq(baseUrl, '/api/telegram/qstash/test', 'POST', {
+      chatId: TEST_CHAT_ID,
+    });
+    assert.equal(testRes.status, 200);
+    assert.equal(testRes.json.ok, true);
+    assert.equal(qstashPublished.length, 3);
+    assert.equal(qstashPublished[2].notBefore, String(Math.floor((fakeNow + 10_000) / 1000)));
+  } finally {
+    bundle.dispose();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

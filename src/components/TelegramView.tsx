@@ -2,9 +2,8 @@ import { useEffect, useState, type FormEvent } from 'react';
 import {
   AlarmClock,
   Bell,
-  Check,
   CheckCircle2,
-  Copy,
+  Cloud,
   Eye,
   EyeOff,
   KeyRound,
@@ -40,6 +39,7 @@ export interface ArmedAlarmViewItem {
   title: string;
   triggerAtMs: number;
   syncedOnServer: boolean;
+  syncedOnCloud?: boolean;
   task?: TaskItem;
   timer?: QuickTimerItem;
 }
@@ -62,6 +62,8 @@ interface TelegramViewProps {
     soundAlertsEnabled?: boolean;
   }) => Promise<void> | void;
   onDisconnectBot: () => Promise<void>;
+  onSaveQStash: (qstashToken: string, qstashUrl: string) => Promise<void>;
+  onDisconnectQStash: () => Promise<void>;
   onSendTestMessage: (chatId: string, botTokenOverride?: string) => Promise<void>;
   onSendDailyDigest: (chatId: string, botTokenOverride?: string) => Promise<void>;
   onStartQuickTimer: (label: string, durationSec: number) => void;
@@ -98,6 +100,8 @@ export function TelegramView({
   onRefreshStatus,
   onSavePreferences,
   onDisconnectBot,
+  onSaveQStash,
+  onDisconnectQStash,
   onSendTestMessage,
   onSendDailyDigest,
   onStartQuickTimer,
@@ -108,15 +112,19 @@ export function TelegramView({
 
   // Unified Bot Token + Chat ID + Alarm preferences state
   const [botTokenInput, setBotTokenInput] = useState(profile.telegramBotToken);
-  const [cronPath, setCronPath] = useState<string>('');
-  const [cronCopied, setCronCopied] = useState(false);
-  const [cronTestMsg, setCronTestMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [testingCron, setTestingCron] = useState(false);
   const [showToken, setShowToken] = useState(false);
   const [chatIdInput, setChatIdInput] = useState(profile.telegramChatId);
   const [minutesBefore, setMinutesBefore] = useState(profile.reminderMinutesBefore);
   const [autoNotify, setAutoNotify] = useState(profile.autoNotifyEnabled);
   const [soundAlerts, setSoundAlerts] = useState(profile.soundAlertsEnabled);
+
+  // Upstash QStash cloud delivery state (direct-to-Telegram while app is closed/locked)
+  const [qstashTokenInput, setQstashTokenInput] = useState(profile.qstashToken);
+  const [qstashUrlInput, setQstashUrlInput] = useState(profile.qstashUrl || 'auto');
+  const [showQStashToken, setShowQStashToken] = useState(false);
+  const [qstashFeedback, setQstashFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(
+    null
+  );
 
   // Quick timer form state
   const [timerLabel, setTimerLabel] = useState('');
@@ -131,12 +139,16 @@ export function TelegramView({
   useEffect(() => {
     setBotTokenInput(profile.telegramBotToken);
     setChatIdInput(profile.telegramChatId);
+    setQstashTokenInput(profile.qstashToken);
+    setQstashUrlInput(profile.qstashUrl || 'auto');
     setMinutesBefore(profile.reminderMinutesBefore);
     setAutoNotify(profile.autoNotifyEnabled);
     setSoundAlerts(profile.soundAlertsEnabled);
   }, [
     profile.telegramBotToken,
     profile.telegramChatId,
+    profile.qstashToken,
+    profile.qstashUrl,
     profile.reminderMinutesBefore,
     profile.autoNotifyEnabled,
     profile.soundAlertsEnabled,
@@ -382,60 +394,109 @@ export function TelegramView({
     });
   }
 
-  useEffect(() => {
-    void telegramApiFetch<{ ok?: boolean; cronPath?: string }>('/api/telegram/cron-config', {
-      method: 'POST',
-      body: {},
-    }).then((res) => {
-      if (res.ok && res.data?.cronPath) {
-        setCronPath(res.data.cronPath);
-      }
-    });
-  }, []);
-
-  const fullCronUrl =
-    cronPath && typeof window !== 'undefined' ? `${window.location.origin}${cronPath}` : '';
-
-  async function handleCopyCronUrl() {
-    if (!fullCronUrl) return;
-    try {
-      await navigator.clipboard.writeText(fullCronUrl);
-      setCronCopied(true);
-      setTimeout(() => setCronCopied(false), 2500);
-    } catch {
-      setCronTestMsg({
+  async function handleConnectQStash(e: FormEvent) {
+    e.preventDefault();
+    const cleanedToken = qstashTokenInput.trim();
+    if (!cleanedToken || cleanedToken.length < 20) {
+      setQstashFeedback({
         type: 'err',
-        text: 'No se pudo copiar automáticamente. Selecciona la URL manualmente.',
+        text: 'Pega tu QSTASH_TOKEN obtenido en console.upstash.com (sección QStash).',
       });
+      return;
+    }
+
+    setBusyAction('save-qstash');
+    setQstashFeedback(null);
+    try {
+      const result = await telegramApiFetch<{
+        ok?: boolean;
+        regionUrl?: string;
+        upgradedCount?: number;
+        error?: string;
+      }>('/api/telegram/qstash', {
+        method: 'POST',
+        body: {
+          qstashToken: cleanedToken,
+          qstashUrl: qstashUrlInput || 'auto',
+          ...(profile.telegramBotToken.trim() ? { botToken: profile.telegramBotToken.trim() } : {}),
+        },
+      });
+      if (!result.ok || !result.data?.ok || !result.data.regionUrl) {
+        setQstashFeedback({
+          type: 'err',
+          text:
+            result.error ||
+            result.data?.error ||
+            'Upstash QStash rechazó el token. Verifica el token y la región.',
+        });
+        return;
+      }
+
+      await onSaveQStash(cleanedToken, result.data.regionUrl);
+      const upgraded = result.data.upgradedCount ?? 0;
+      setQstashFeedback({
+        type: 'ok',
+        text:
+          upgraded > 0
+            ? `QStash conectado (${result.data.regionUrl.replace('https://', '')}) y ${upgraded} alarma${upgraded === 1 ? '' : 's'} subida${upgraded === 1 ? '' : 's'} a la nube.`
+            : `QStash conectado (${result.data.regionUrl.replace('https://', '')}). Tus próximas alarmas se enviarán directo a Telegram incluso con la app cerrada.`,
+      });
+    } finally {
+      setBusyAction(null);
     }
   }
 
-  async function handleTestCronPing() {
-    if (!cronPath) return;
-    setTestingCron(true);
-    setCronTestMsg(null);
+  async function handleDisconnectQStashClick() {
+    setBusyAction('unlink-qstash');
+    setQstashFeedback(null);
     try {
-      const res = await telegramApiFetch<{
-        ok?: boolean;
-        dispatchedNow?: number;
-        scheduledCount?: number;
-        botConfigured?: boolean;
-        error?: string;
-      }>(cronPath, { method: 'GET' });
-      if (!res.ok || !res.data?.ok) {
-        setCronTestMsg({
-          type: 'err',
-          text: res.error || res.data?.error || 'No se pudo ejecutar el despertar automático.',
-        });
-      } else {
-        setCronTestMsg({
-          type: 'ok',
-          text: `Despertar verificado: ${res.data.dispatchedNow ?? 0} enviadas ahora · ${res.data.scheduledCount ?? 0} en cola.`,
-        });
-        await onRefreshStatus();
-      }
+      await onDisconnectQStash();
+      setQstashTokenInput('');
+      setQstashUrlInput('auto');
+      setQstashFeedback({
+        type: 'ok',
+        text: 'Upstash QStash desconectado. Las alarmas seguirán funcionando mientras la app esté abierta.',
+      });
     } finally {
-      setTestingCron(false);
+      setBusyAction(null);
+    }
+  }
+
+  async function handleTestQStash10s() {
+    setBusyAction('test-qstash');
+    setQstashFeedback(null);
+    try {
+      const result = await telegramApiFetch<{
+        ok?: boolean;
+        messageId?: string;
+        triggerAtMs?: number;
+        error?: string;
+      }>('/api/telegram/qstash/test', {
+        method: 'POST',
+        body: {
+          chatId: profile.telegramChatId.trim(),
+          ...(profile.telegramBotToken.trim() ? { botToken: profile.telegramBotToken.trim() } : {}),
+          ...(qstashTokenInput.trim() ? { qstashToken: qstashTokenInput.trim() } : {}),
+          ...(qstashUrlInput ? { qstashUrl: qstashUrlInput } : {}),
+        },
+      });
+      if (!result.ok || !result.data?.ok) {
+        setQstashFeedback({
+          type: 'err',
+          text:
+            result.error ||
+            result.data?.error ||
+            'No se pudo programar la prueba en QStash. Verifica Bot Token, Chat ID y QStash.',
+        });
+        return;
+      }
+
+      setQstashFeedback({
+        type: 'ok',
+        text: 'Prueba programada en QStash: cierra la app o bloquea tu celular ahora y recibirás el mensaje en Telegram en ~10 segundos.',
+      });
+    } finally {
+      setBusyAction(null);
     }
   }
 
@@ -948,14 +1009,20 @@ export function TelegramView({
                           <span aria-hidden="true" className="text-[#565E70]">·</span>
                           <span
                             className={
-                              item.syncedOnServer ? 'text-[#7CC8FF]' : 'text-[#E6C67A]'
+                              item.syncedOnCloud
+                                ? 'text-[#7CC8FF] font-semibold'
+                                : item.syncedOnServer
+                                  ? 'text-[#A8D5BA]'
+                                  : 'text-[#E6C67A]'
                             }
                           >
-                            {item.syncedOnServer
-                              ? 'Listo en bot'
-                              : serverStatus.configured
-                                ? 'Sincronizando...'
-                                : 'Bot sin conectar'}
+                            {item.syncedOnCloud
+                              ? 'En la nube (QStash)'
+                              : item.syncedOnServer
+                                ? 'Listo en bot'
+                                : serverStatus.configured
+                                  ? 'Sincronizando...'
+                                  : 'Bot sin conectar'}
                           </span>
                         </div>
                         <div className="font-gothic text-sm sm:text-base font-semibold text-[#F2E6CE] truncate">
@@ -1001,71 +1068,144 @@ export function TelegramView({
             )}
           </section>
 
-          {/* Closed-App Background Delivery Card (External 1-Min Cron Wake-Up) */}
+          {/* Closed-App & Locked-Phone Cloud Scheduler (Upstash QStash -> Telegram Direct) */}
           <section
-            aria-label="Envío automático con la app cerrada"
-            className="gothic-stone-panel relative border border-[#3B82C4]/60 p-5 sm:p-6 space-y-3.5"
+            aria-label="Envío con la app cerrada y celular bloqueado mediante Upstash QStash"
+            className="gothic-stone-panel relative border border-[#3B82C4]/65 p-5 sm:p-6 space-y-4"
           >
             <GothicCornerFiligree position="tl" tone="silver" />
             <GothicCornerFiligree position="tr" tone="silver" />
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#3B82C4]/25">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#3B82C4]/25">
               <h3 className="inline-flex items-center gap-2 font-gothic text-sm sm:text-base font-bold tracking-[0.08em] text-[#F2E6CE] uppercase">
-                <Radio className="w-4 h-4 text-[#7CC8FF]" />
-                Envío con la app cerrada (Cron automático)
+                <Cloud className="w-4 h-4 text-[#7CC8FF]" />
+                App cerrada y celular bloqueado (Upstash QStash)
               </h3>
-              {serverStatus.lastCronPingAt && (
-                <span className="text-[11px] font-mono text-[#7CC8FF]">
-                  Último pulso: {formatSpanishDateTime(serverStatus.lastCronPingAt)}
-                </span>
-              )}
+              <div className="flex items-center gap-3 font-mono text-xs">
+                {serverStatus.qstashConfigured ? (
+                  <>
+                    <span className="inline-flex items-center gap-1.5 text-[#7CC8FF] font-semibold">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      Nube activa
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleDisconnectQStashClick()}
+                      disabled={busyAction === 'unlink-qstash'}
+                      className="inline-flex items-center gap-1 text-[#F4B6BC] hover:underline cursor-pointer"
+                    >
+                      <Unlink className="w-3.5 h-3.5" />
+                      Desconectar
+                    </button>
+                  </>
+                ) : (
+                  <span className="text-[#E6C67A]">Sin configurar</span>
+                )}
+              </div>
             </div>
 
-            <p className="text-xs sm:text-sm text-[#C7BDA9] leading-relaxed">
-              Mientras mantengas la pestaña abierta (incluso en segundo plano), el enlace vivo despierta al servidor al instante. Si cierras el navegador o bloqueas el celular, el servidor en la nube se suspende; para recibir alertas puntuales incluso con la app cerrada, pega esta URL personal en un servicio gratuito como <strong className="text-[#F2E6CE]">cron-job.org</strong> cada <strong className="text-[#E6C67A]">1 minuto</strong>:
-            </p>
+            <div className="space-y-2 text-xs sm:text-sm text-[#C7BDA9] leading-relaxed">
+              <p>
+                Conecta tu cuenta gratuita de <strong className="text-[#F2E6CE]">Upstash QStash</strong> (sin tarjeta, hasta 500 alertas/día y hasta 7 días de anticipación) para que QStash dispare cada alarma <strong className="text-[#7CC8FF]">directo a tu bot de Telegram</strong> aunque cierres la app, bloquees el celular o el servidor esté dormido.
+              </p>
+              <ol className="list-decimal list-inside space-y-1 text-xs text-[#A99F8C]">
+                <li>
+                  Entra a <span className="font-mono text-[#D8ECFF]">console.upstash.com</span>, abre la pestaña <strong className="text-[#EDE3CE]">QStash</strong> y copia tu <span className="font-mono text-[#E6C67A]">QSTASH_TOKEN</span>.
+                </li>
+                <li>
+                  Pégalo abajo y pulsa <strong className="text-[#EDE3CE]">Conectar QStash</strong> (la región US/EU se detecta sola).
+                </li>
+                <li>
+                  Usa <strong className="text-[#EDE3CE]">Probar nube (10 s)</strong> y bloquea tu teléfono para confirmar la llegada real.
+                </li>
+              </ol>
+            </div>
 
-            {cronTestMsg && (
+            {qstashFeedback && (
               <div
                 role="status"
-                className={`p-2.5 text-xs font-mono border ${
-                  cronTestMsg.type === 'ok'
+                className={`p-3 text-xs font-mono border ${
+                  qstashFeedback.type === 'ok'
                     ? 'bg-[#102536] border-[#3B82C4] text-[#D8ECFF]'
                     : 'bg-[#3A1118] border-[#9E1B24] text-[#F8C6CB]'
                 }`}
               >
-                {cronTestMsg.text}
+                {qstashFeedback.text}
               </div>
             )}
 
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                readOnly
-                aria-label="URL de despertar automático por Cron"
-                value={fullCronUrl || 'Generando URL de despertar...'}
-                onFocus={(e) => e.currentTarget.select()}
-                className="flex-1 px-3 py-2 bg-[#090C14] border border-[#313B52] text-[#D8ECFF] font-mono text-xs focus:outline-none focus:border-[#7CC8FF]"
-              />
-              <button
-                type="button"
-                onClick={() => void handleCopyCronUrl()}
-                disabled={!fullCronUrl}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-mono font-semibold border border-[#C8A253] bg-[#1A2233] hover:bg-[#243047] text-[#F2E6CE] disabled:opacity-50 cursor-pointer whitespace-nowrap"
-              >
-                {cronCopied ? <Check className="w-3.5 h-3.5 text-[#7CC8FF]" /> : <Copy className="w-3.5 h-3.5" />}
-                {cronCopied ? 'Copiada' : 'Copiar URL'}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleTestCronPing()}
-                disabled={!cronPath || testingCron}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-mono font-semibold border border-[#3B82C4] bg-[#122847] hover:bg-[#1B3B66] text-[#D8ECFF] disabled:opacity-50 cursor-pointer whitespace-nowrap"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${testingCron ? 'animate-spin' : ''}`} />
-                {testingCron ? 'Probando...' : 'Probar despertar'}
-              </button>
-            </div>
+            <form onSubmit={handleConnectQStash} className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-7">
+                  <label
+                    htmlFor="qstash-token-input"
+                    className="block font-gothic text-xs font-bold uppercase tracking-wider text-[#E6C67A] mb-1"
+                  >
+                    Token de QStash (QSTASH_TOKEN)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="qstash-token-input"
+                      type={showQStashToken ? 'text' : 'password'}
+                      autoComplete="off"
+                      value={qstashTokenInput}
+                      onChange={(e) => setQstashTokenInput(e.target.value)}
+                      placeholder="eyJVc2VySUQiOi..."
+                      className="flex-1 min-w-0 px-3 py-2 bg-[#090C14] border border-[#313B52] text-[#EDE3CE] placeholder:text-[#667085] font-mono text-sm focus:outline-none focus:border-[#7CC8FF]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowQStashToken((v) => !v)}
+                      aria-label={showQStashToken ? 'Ocultar token de QStash' : 'Mostrar token de QStash'}
+                      className="px-3 py-2 border border-[#313B52] bg-[#121826] hover:bg-[#1B2438] text-[#D8ECFF] cursor-pointer shrink-0"
+                    >
+                      {showQStashToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="sm:col-span-5">
+                  <label
+                    htmlFor="qstash-region-select"
+                    className="block font-gothic text-xs font-bold uppercase tracking-wider text-[#E6C67A] mb-1"
+                  >
+                    Región (QSTASH_URL)
+                  </label>
+                  <select
+                    id="qstash-region-select"
+                    value={qstashUrlInput}
+                    onChange={(e) => setQstashUrlInput(e.target.value)}
+                    className="w-full px-3 py-2 bg-[#090C14] border border-[#313B52] text-[#EDE3CE] font-mono text-xs sm:text-sm focus:outline-none focus:border-[#7CC8FF]"
+                  >
+                    <option value="auto">Auto-detectar (Recomendado)</option>
+                    <option value="https://qstash-us-east-1.upstash.io">US East (qstash-us-east-1)</option>
+                    <option value="https://qstash.upstash.io">EU (qstash.upstash.io)</option>
+                    <option value="https://qstash-eu-central-1.upstash.io">EU Central (qstash-eu-central-1)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2.5 pt-1">
+                <button
+                  type="submit"
+                  disabled={busyAction === 'save-qstash'}
+                  className="flex-1 min-w-[170px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-gothic font-bold uppercase tracking-wider border border-[#C8A253] bg-[#8A1620] hover:bg-[#A61C28] text-[#F7EFE0] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                >
+                  <Cloud className="w-3.5 h-3.5" />
+                  {busyAction === 'save-qstash' ? 'Verificando...' : 'Conectar QStash'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleTestQStash10s()}
+                  disabled={busyAction === 'test-qstash' || !serverStatus.qstashConfigured}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-mono font-semibold border border-[#3B82C4] bg-[#122847] hover:bg-[#1B3B66] text-[#D8ECFF] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  {busyAction === 'test-qstash' ? 'Programando...' : 'Probar nube (10 s)'}
+                </button>
+              </div>
+            </form>
           </section>
         </div>
       )}

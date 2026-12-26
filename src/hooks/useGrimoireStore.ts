@@ -40,6 +40,8 @@ function hydrateProfile(raw?: Partial<UserProfile>): UserProfile {
     ownerId: 'local',
     telegramBotToken: typeof raw?.telegramBotToken === 'string' ? raw.telegramBotToken : '',
     telegramChatId: typeof raw?.telegramChatId === 'string' ? raw.telegramChatId : '',
+    qstashToken: typeof raw?.qstashToken === 'string' ? raw.qstashToken : '',
+    qstashUrl: typeof raw?.qstashUrl === 'string' ? raw.qstashUrl : '',
     reminderMinutesBefore:
       typeof raw?.reminderMinutesBefore === 'number' && Number.isFinite(raw.reminderMinutesBefore)
         ? Math.max(0, raw.reminderMinutesBefore)
@@ -343,6 +345,26 @@ export function useGrimoireStore() {
     }));
   }, []);
 
+  const saveQStashCredentials = useCallback((qstashToken: string, qstashUrl: string) => {
+    const nowIso = new Date().toISOString();
+    setProfile((prev) => ({
+      ...prev,
+      qstashToken,
+      qstashUrl,
+      updatedAt: nowIso,
+    }));
+  }, []);
+
+  const clearSavedQStash = useCallback(() => {
+    const nowIso = new Date().toISOString();
+    setProfile((prev) => ({
+      ...prev,
+      qstashToken: '',
+      qstashUrl: '',
+      updatedAt: nowIso,
+    }));
+  }, []);
+
   const updateDisplayName = useCallback((displayName: string) => {
     const cleaned = displayName.trim().slice(0, 80);
     if (!cleaned) return;
@@ -415,6 +437,8 @@ export function useGrimoireStore() {
     deleteCategory,
     saveTelegramPreferences,
     clearSavedBotToken,
+    saveQStashCredentials,
+    clearSavedQStash,
     updateDisplayName,
     recordNotificationLog,
     addQuickTimer,

@@ -86,6 +86,8 @@ export interface UserProfile {
   level: number;
   telegramBotToken: string;
   telegramChatId: string;
+  qstashToken: string;
+  qstashUrl: string;
   reminderMinutesBefore: number;
   autoNotifyEnabled: boolean;
   soundAlertsEnabled: boolean;
@@ -113,6 +115,9 @@ export interface TelegramServerStatus {
   defaultChatIdMasked: string | null;
   scheduledCount?: number;
   scheduledIds?: string[];
+  cloudScheduledIds?: string[];
+  qstashConfigured?: boolean;
+  qstashRegionUrl?: string | null;
   recentDispatches?: TelegramDispatchEvent[];
   lastCronPingAt?: string | null;
   configHint?: string | null;

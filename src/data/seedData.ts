@@ -228,6 +228,8 @@ export const DEFAULT_PROFILE: UserProfile = {
   level: 1,
   telegramBotToken: '',
   telegramChatId: '',
+  qstashToken: '',
+  qstashUrl: '',
   reminderMinutesBefore: 0,
   autoNotifyEnabled: true,
   soundAlertsEnabled: true,

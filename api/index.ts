@@ -7,6 +7,14 @@ import path from 'node:path';
 const TELEGRAM_TOKEN_REGEX = /^\d{5,16}:[A-Za-z0-9_-]{20,80}$/;
 const TELEGRAM_CHAT_ID_REGEX = /^-?[0-9]{5,20}$/;
 const TASK_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const QSTASH_TOKEN_REGEX = /^[A-Za-z0-9._~+/=-]{20,512}$/;
+const QSTASH_MESSAGE_ID_REGEX = /^[a-zA-Z0-9_-]{4,128}$/;
+const ALLOWED_QSTASH_ORIGINS = [
+  'https://qstash-us-east-1.upstash.io',
+  'https://qstash.upstash.io',
+  'https://qstash-eu-central-1.upstash.io',
+] as const;
+const QSTASH_MAX_DELAY_MS = 7 * 24 * 3600_000 - 60_000;
 
 interface BotIdentity {
   username: string | null;
@@ -21,6 +29,8 @@ interface ScheduledReminder {
   message: string;
   sent: boolean;
   attempts: number;
+  qstashMessageId?: string | null;
+  qstashRegionUrl?: string | null;
 }
 
 export interface DispatchedReminder {
@@ -40,6 +50,8 @@ export interface TelegramAppOptions {
   envBotToken?: () => string | undefined;
   envChatId?: () => string | undefined;
   envCronSecret?: () => string | undefined;
+  envQStashToken?: () => string | undefined;
+  envQStashUrl?: () => string | undefined;
   /** Path for local runtime persistence across restarts; pass null to disable disk I/O in tests */
   stateFilePath?: string | null;
   /** Enable exact internal setTimeout scheduling (defaults to true) */
@@ -88,8 +100,20 @@ const DEFAULT_STATE_FILE = path.join(
 interface PersistedSchedulerState {
   cronSecret?: string;
   sessionBotToken?: string | null;
+  sessionQStashToken?: string | null;
+  sessionQStashUrl?: string | null;
   scheduledReminders?: ScheduledReminder[];
   lastCronPingAt?: string | null;
+}
+
+function normalizeQStashOrigin(raw?: string): string | null | 'INVALID' {
+  const cleaned = stripEnvValue(raw).replace(/\/+$/, '');
+  if (!cleaned || cleaned.toLowerCase() === 'auto') return null;
+  const lowered = cleaned.toLowerCase();
+  for (const allowed of ALLOWED_QSTASH_ORIGINS) {
+    if (lowered === allowed) return allowed;
+  }
+  return 'INVALID';
 }
 
 function timingSafeEquals(a: string, b: string): boolean {
@@ -105,12 +129,16 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
   const readEnvBotToken = options?.envBotToken ?? (() => process.env.TELEGRAM_BOT_TOKEN);
   const readEnvChatId = options?.envChatId ?? (() => process.env.TELEGRAM_CHAT_ID);
   const readEnvCronSecret = options?.envCronSecret ?? (() => process.env.TELEGRAM_CRON_SECRET);
+  const readEnvQStashToken = options?.envQStashToken ?? (() => process.env.QSTASH_TOKEN);
+  const readEnvQStashUrl = options?.envQStashUrl ?? (() => process.env.QSTASH_URL);
   const stateFilePath =
     options && 'stateFilePath' in options ? options.stateFilePath : DEFAULT_STATE_FILE;
   const enableInternalTimer = options?.enableInternalTimer ?? true;
 
   // Per-instance runtime state (never echoed to clients)
   let sessionBotToken: string | null = null;
+  let sessionQStashToken: string | null = null;
+  let sessionQStashUrl: string | null = null;
   let cachedIdentity: { tokenFingerprint: string; identity: BotIdentity } | null = null;
   let cronSecret: string = '';
   let lastCronPingAt: string | null = null;
@@ -138,6 +166,18 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
           ) {
             sessionBotToken = parsed.sessionBotToken;
           }
+          if (
+            typeof parsed.sessionQStashToken === 'string' &&
+            QSTASH_TOKEN_REGEX.test(parsed.sessionQStashToken)
+          ) {
+            sessionQStashToken = parsed.sessionQStashToken;
+          }
+          if (typeof parsed.sessionQStashUrl === 'string') {
+            const normUrl = normalizeQStashOrigin(parsed.sessionQStashUrl);
+            if (normUrl && normUrl !== 'INVALID') {
+              sessionQStashUrl = normUrl;
+            }
+          }
           if (typeof parsed.lastCronPingAt === 'string') {
             lastCronPingAt = parsed.lastCronPingAt;
           }
@@ -157,6 +197,15 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
                 item.triggerAtMs >= cutoff &&
                 !item.sent
               ) {
+                const msgId =
+                  typeof item.qstashMessageId === 'string' &&
+                  QSTASH_MESSAGE_ID_REGEX.test(item.qstashMessageId)
+                    ? item.qstashMessageId
+                    : null;
+                const regionUrl =
+                  typeof item.qstashRegionUrl === 'string'
+                    ? normalizeQStashOrigin(item.qstashRegionUrl)
+                    : null;
                 scheduledReminders.set(item.taskId, {
                   taskId: item.taskId,
                   taskTitle:
@@ -168,6 +217,8 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
                   message: item.message.slice(0, 2000),
                   sent: false,
                   attempts: typeof item.attempts === 'number' ? item.attempts : 0,
+                  qstashMessageId: msgId,
+                  qstashRegionUrl: regionUrl && regionUrl !== 'INVALID' ? regionUrl : null,
                 });
               }
             }
@@ -193,6 +244,8 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
       const payload: PersistedSchedulerState = {
         cronSecret,
         sessionBotToken,
+        sessionQStashToken,
+        sessionQStashUrl,
         lastCronPingAt,
         scheduledReminders: Array.from(scheduledReminders.values()).filter((r) => !r.sent),
       };
@@ -204,12 +257,167 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
     }
   }
 
+  function getActiveQStashConfig(): { token: string; regionUrl: string } | null {
+    if (sessionQStashToken && QSTASH_TOKEN_REGEX.test(sessionQStashToken)) {
+      return {
+        token: sessionQStashToken,
+        regionUrl: sessionQStashUrl || 'https://qstash.upstash.io',
+      };
+    }
+    const envToken = stripEnvValue(readEnvQStashToken());
+    if (envToken && QSTASH_TOKEN_REGEX.test(envToken)) {
+      const normEnvUrl = normalizeQStashOrigin(readEnvQStashUrl());
+      return {
+        token: envToken,
+        regionUrl: normEnvUrl && normEnvUrl !== 'INVALID' ? normEnvUrl : 'https://qstash.upstash.io',
+      };
+    }
+    return null;
+  }
+
+  function maybeRehydrateQStash(rawToken: unknown, rawUrl?: unknown): void {
+    if (typeof rawToken !== 'string') return;
+    const cleaned = stripEnvValue(rawToken);
+    if (!QSTASH_TOKEN_REGEX.test(cleaned)) return;
+    const normUrl = typeof rawUrl === 'string' ? normalizeQStashOrigin(rawUrl) : null;
+    if (normUrl === 'INVALID') return;
+    const nextUrl = normUrl || sessionQStashUrl || 'https://qstash.upstash.io';
+    if (sessionQStashToken !== cleaned || sessionQStashUrl !== nextUrl) {
+      sessionQStashToken = cleaned;
+      sessionQStashUrl = nextUrl;
+      persistState();
+    }
+  }
+
+  async function validateQStashCredentials(
+    token: string,
+    preferredOrigin: string | null
+  ): Promise<{ ok: boolean; regionUrl?: string; error?: string }> {
+    const candidates = preferredOrigin ? [preferredOrigin] : [...ALLOWED_QSTASH_ORIGINS];
+    for (const origin of candidates) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8_000);
+      try {
+        const res = await fetchFn(`${origin}/v2/schedules`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        });
+        if (res.ok) {
+          return { ok: true, regionUrl: origin };
+        }
+      } catch {
+        // Try next region candidate
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return {
+      ok: false,
+      error:
+        'Upstash QStash rechazó el token o la región no coincide. Copia QSTASH_TOKEN desde console.upstash.com (sección QStash).',
+    };
+  }
+
+  async function publishToQStash(
+    qstash: { token: string; regionUrl: string },
+    botToken: string,
+    payload: {
+      dedupKey: string;
+      chatId: string;
+      text: string;
+      triggerAtMs: number;
+    }
+  ): Promise<{ ok: boolean; messageId?: string; error?: string }> {
+    if (!TELEGRAM_TOKEN_REGEX.test(botToken)) {
+      return { ok: false, error: 'Token de Telegram inválido.' };
+    }
+    const targetTelegramUrl = `https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`;
+    const publishUrl = `${qstash.regionUrl}/v2/publish/${targetTelegramUrl}`;
+    const notBeforeSec = Math.floor(payload.triggerAtMs / 1000);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+
+    try {
+      const res = await fetchFn(publishUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${qstash.token}`,
+          'Content-Type': 'application/json',
+          'Upstash-Not-Before': String(notBeforeSec),
+          'Upstash-Retries': '2',
+          'Upstash-Deduplication-Id': payload.dedupKey.slice(0, 120),
+        },
+        body: JSON.stringify({
+          chat_id: payload.chatId,
+          text: payload.text,
+          disable_web_page_preview: true,
+        }),
+        signal: controller.signal,
+      });
+      const rawText = await res.text();
+      let parsed: { messageId?: string; error?: string } | null = null;
+      try {
+        parsed = rawText ? (JSON.parse(rawText) as { messageId?: string; error?: string }) : null;
+      } catch {
+        parsed = null;
+      }
+      if (!res.ok || !parsed?.messageId) {
+        return {
+          ok: false,
+          error: parsed?.error || `QStash respondió con error (${res.status}).`,
+        };
+      }
+      return { ok: true, messageId: parsed.messageId };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      return {
+        ok: false,
+        error: isAbort
+          ? 'Tiempo de espera agotado al contactar Upstash QStash.'
+          : 'No se pudo conectar con Upstash QStash.',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function cancelQStashMessage(
+    messageId?: string | null,
+    regionUrlOverride?: string | null
+  ): Promise<void> {
+    if (!messageId || !QSTASH_MESSAGE_ID_REGEX.test(messageId)) return;
+    const active = getActiveQStashConfig();
+    if (!active) return;
+    const normOverride = regionUrlOverride ? normalizeQStashOrigin(regionUrlOverride) : null;
+    const baseUrl =
+      normOverride && normOverride !== 'INVALID' ? normOverride : active.regionUrl;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6_000);
+    try {
+      await fetchFn(`${baseUrl}/v2/messages/${encodeURIComponent(messageId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${active.token}` },
+        signal: controller.signal,
+      });
+    } catch {
+      // Best-effort cancel (message may have already been delivered)
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   function broadcastSseSync(): void {
     if (sseClients.size === 0) return;
     const activeEntries = Array.from(scheduledReminders.values()).filter((r) => !r.sent);
+    const activeQStash = getActiveQStashConfig();
     const data = JSON.stringify({
       scheduledCount: activeEntries.length,
       scheduledIds: activeEntries.map((r) => r.taskId),
+      cloudScheduledIds: activeEntries.filter((r) => Boolean(r.qstashMessageId)).map((r) => r.taskId),
+      qstashConfigured: Boolean(activeQStash),
+      qstashRegionUrl: activeQStash?.regionUrl ?? null,
       recentDispatches: getRecentDispatches(),
       lastCronPingAt,
     });
@@ -389,6 +597,27 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
     for (const [taskId, item] of scheduledReminders.entries()) {
       if (item.sent) continue;
       if (now < item.triggerAtMs) continue;
+
+      // If already handed off to Upstash QStash, let QStash deliver directly to Telegram (zero duplicate pings)
+      if (item.qstashMessageId) {
+        if (now < item.triggerAtMs + 2_000) continue;
+        item.sent = true;
+        dispatchedReminders.set(taskId, {
+          taskId,
+          taskTitle: item.taskTitle,
+          chatId: item.chatId,
+          triggerAtMs: item.triggerAtMs,
+          messageId: null,
+          sentAt: new Date(nowFn()).toISOString(),
+          deliveryStatus: 'enviada',
+          detail: 'Alarma programada y entregada desde la nube (QStash)',
+        });
+        scheduledReminders.delete(taskId);
+        pruneDispatchCaches();
+        dispatchedNow += 1;
+        queueChanged = true;
+        continue;
+      }
 
       // Mark sent before network call to prevent duplicate sends across overlapping ticks
       item.sent = true;
@@ -570,9 +799,13 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
   app.get('/api/telegram/status', async (_req: Request, res: Response) => {
     await processDueScheduledReminders();
     const { token, source, envInvalidFormat } = getActiveBotToken();
+    const activeQStash = getActiveQStashConfig();
     const defaultChat = stripEnvValue(readEnvChatId());
     const hasDefaultChatId = TELEGRAM_CHAT_ID_REGEX.test(defaultChat);
     const activeEntries = Array.from(scheduledReminders.values()).filter((r) => !r.sent);
+    const cloudScheduledIds = activeEntries
+      .filter((r) => Boolean(r.qstashMessageId))
+      .map((r) => r.taskId);
     const recentDispatches = getRecentDispatches();
 
     if (!token) {
@@ -585,6 +818,9 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
         defaultChatIdMasked: hasDefaultChatId ? maskChatId(defaultChat) : null,
         scheduledCount: activeEntries.length,
         scheduledIds: activeEntries.map((r) => r.taskId),
+        cloudScheduledIds,
+        qstashConfigured: Boolean(activeQStash),
+        qstashRegionUrl: activeQStash?.regionUrl ?? null,
         recentDispatches,
         lastCronPingAt,
         configHint: envInvalidFormat
@@ -604,6 +840,9 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
       defaultChatIdMasked: hasDefaultChatId ? maskChatId(defaultChat) : null,
       scheduledCount: activeEntries.length,
       scheduledIds: activeEntries.map((r) => r.taskId),
+      cloudScheduledIds,
+      qstashConfigured: Boolean(activeQStash),
+      qstashRegionUrl: activeQStash?.regionUrl ?? null,
       recentDispatches,
       lastCronPingAt,
       configHint: identity
@@ -662,7 +901,12 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
     '/api/telegram/session-bot',
     verifyMutationOrigin,
     strictTelegramLimiter,
-    (_req: Request, res: Response) => {
+    async (_req: Request, res: Response) => {
+      for (const item of scheduledReminders.values()) {
+        if (item.qstashMessageId) {
+          await cancelQStashMessage(item.qstashMessageId, item.qstashRegionUrl);
+        }
+      }
       sessionBotToken = null;
       cachedIdentity = null;
       scheduledReminders.clear();
@@ -678,12 +922,185 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
     }
   );
 
+  // Connect & validate Upstash QStash token (direct-to-Telegram closed-app delivery)
+  app.post(
+    '/api/telegram/qstash',
+    verifyMutationOrigin,
+    strictTelegramLimiter,
+    async (req: Request, res: Response) => {
+      maybeRehydrateSessionToken(req.body?.botToken);
+      const rawToken = typeof req.body?.qstashToken === 'string' ? stripEnvValue(req.body.qstashToken) : '';
+      const rawUrl = typeof req.body?.qstashUrl === 'string' ? req.body.qstashUrl : '';
+
+      if (!QSTASH_TOKEN_REGEX.test(rawToken)) {
+        res.status(400).json({
+          ok: false,
+          error: 'El token de Upstash QStash no tiene un formato válido. Cópialo desde console.upstash.com.',
+        });
+        return;
+      }
+
+      const normUrl = normalizeQStashOrigin(rawUrl);
+      if (normUrl === 'INVALID') {
+        res.status(400).json({
+          ok: false,
+          error:
+            'Región de QStash inválida. Selecciona Auto-detectar, US East (qstash-us-east-1.upstash.io) o EU (qstash.upstash.io).',
+        });
+        return;
+      }
+
+      const check = await validateQStashCredentials(rawToken, normUrl);
+      if (!check.ok || !check.regionUrl) {
+        res.status(400).json({
+          ok: false,
+          error: check.error || 'Upstash QStash rechazó el token proporcionado.',
+        });
+        return;
+      }
+
+      sessionQStashToken = rawToken;
+      sessionQStashUrl = check.regionUrl;
+
+      // Immediately upgrade any eligible armed reminders to QStash cloud delivery
+      const { token: botToken } = getActiveBotToken();
+      const now = nowFn();
+      let upgradedCount = 0;
+      if (botToken) {
+        for (const item of scheduledReminders.values()) {
+          if (item.sent || item.qstashMessageId) continue;
+          if (item.triggerAtMs > now + 2_000 && item.triggerAtMs <= now + QSTASH_MAX_DELAY_MS) {
+            const pub = await publishToQStash(
+              { token: rawToken, regionUrl: check.regionUrl },
+              botToken,
+              {
+                dedupKey: `grimoire-${item.taskId}-${Math.floor(item.triggerAtMs / 1000)}`,
+                chatId: item.chatId,
+                text: item.message,
+                triggerAtMs: item.triggerAtMs,
+              }
+            );
+            if (pub.ok && pub.messageId) {
+              item.qstashMessageId = pub.messageId;
+              item.qstashRegionUrl = check.regionUrl;
+              upgradedCount += 1;
+            }
+          }
+        }
+      }
+
+      persistState();
+      broadcastSseSync();
+      const activeEntries = Array.from(scheduledReminders.values()).filter((r) => !r.sent);
+      res.json({
+        ok: true,
+        regionUrl: check.regionUrl,
+        upgradedCount,
+        cloudScheduledIds: activeEntries
+          .filter((r) => Boolean(r.qstashMessageId))
+          .map((r) => r.taskId),
+      });
+    }
+  );
+
+  app.delete(
+    '/api/telegram/qstash',
+    verifyMutationOrigin,
+    strictTelegramLimiter,
+    async (_req: Request, res: Response) => {
+      for (const item of scheduledReminders.values()) {
+        if (item.qstashMessageId) {
+          await cancelQStashMessage(item.qstashMessageId, item.qstashRegionUrl);
+          item.qstashMessageId = null;
+          item.qstashRegionUrl = null;
+        }
+      }
+      sessionQStashToken = null;
+      sessionQStashUrl = null;
+      persistState();
+      armNextServerTimer();
+      broadcastSseSync();
+      res.json({ ok: true });
+    }
+  );
+
+  // Schedule a 10-second delayed test alarm directly via Upstash QStash -> Telegram API
+  app.post(
+    '/api/telegram/qstash/test',
+    verifyMutationOrigin,
+    strictTelegramLimiter,
+    async (req: Request, res: Response) => {
+      maybeRehydrateSessionToken(req.body?.botToken);
+      maybeRehydrateQStash(req.body?.qstashToken, req.body?.qstashUrl);
+
+      const { token: botToken } = getActiveBotToken();
+      if (!botToken) {
+        res.status(400).json({
+          ok: false,
+          error: 'Primero conecta tu bot de Telegram en la pestaña Token y Chat ID.',
+        });
+        return;
+      }
+
+      const activeQStash = getActiveQStashConfig();
+      if (!activeQStash) {
+        res.status(400).json({
+          ok: false,
+          error: 'Primero conecta tu token de Upstash QStash abajo.',
+        });
+        return;
+      }
+
+      const requestedChatId = typeof req.body?.chatId === 'string' ? req.body.chatId.trim() : '';
+      const fallbackChatId = stripEnvValue(readEnvChatId());
+      const targetChatId = requestedChatId || fallbackChatId;
+      if (!TELEGRAM_CHAT_ID_REGEX.test(targetChatId)) {
+        res.status(400).json({
+          ok: false,
+          error: 'Registra primero un Chat ID válido en Token y Chat ID.',
+        });
+        return;
+      }
+
+      const triggerAtMs = nowFn() + 10_000;
+      const text = [
+        'NOCTURNE GRIMOIRE — PRUEBA EN LA NUBE (QSTASH)',
+        '────────────────────────',
+        'Esta alarma fue disparada directo desde Upstash QStash sin necesidad de tener la app abierta.',
+      ].join('\n');
+
+      const pub = await publishToQStash(activeQStash, botToken, {
+        dedupKey: `grimoire-cloud-test-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+        chatId: targetChatId,
+        text,
+        triggerAtMs,
+      });
+
+      if (!pub.ok || !pub.messageId) {
+        res.status(400).json({
+          ok: false,
+          error: pub.error || 'Upstash QStash no pudo programar la prueba.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        messageId: pub.messageId,
+        triggerAtMs,
+        regionUrl: activeQStash.regionUrl,
+      });
+    }
+  );
+
   app.post(
     '/api/telegram/schedule',
     verifyMutationOrigin,
     scheduleLimiter,
     async (req: Request, res: Response) => {
       maybeRehydrateSessionToken(req.body?.botToken);
+      maybeRehydrateQStash(req.body?.qstashToken, req.body?.qstashUrl);
+
       const items = Array.isArray(req.body?.reminders) ? req.body.reminders : [];
       const fallbackChatId = stripEnvValue(readEnvChatId());
       const now = nowFn();
@@ -692,6 +1109,8 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
       const maxTriggerMs = now + 730 * 24 * 3600_000;
 
       const activeIds = new Set<string>();
+      const { token: botToken } = getActiveBotToken();
+      const activeQStash = getActiveQStashConfig();
       let accepted = 0;
 
       for (const raw of items.slice(0, MAX_REMINDERS_PER_QUEUE)) {
@@ -744,8 +1163,52 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
           existing.triggerAtMs === triggerAtMs &&
           existing.message === message
         ) {
+          // If QStash became active after this alarm was initially queued locally, upgrade it now
+          if (
+            !existing.qstashMessageId &&
+            activeQStash &&
+            botToken &&
+            triggerAtMs > now + 2_000 &&
+            triggerAtMs <= now + QSTASH_MAX_DELAY_MS
+          ) {
+            const pub = await publishToQStash(activeQStash, botToken, {
+              dedupKey: `grimoire-${taskId}-${Math.floor(triggerAtMs / 1000)}`,
+              chatId,
+              text: message,
+              triggerAtMs,
+            });
+            if (pub.ok && pub.messageId) {
+              existing.qstashMessageId = pub.messageId;
+              existing.qstashRegionUrl = activeQStash.regionUrl;
+            }
+          }
           accepted++;
           continue;
+        }
+
+        // Cancel previous cloud alarm before replacing with updated time/message
+        if (existing?.qstashMessageId) {
+          await cancelQStashMessage(existing.qstashMessageId, existing.qstashRegionUrl);
+        }
+
+        let qstashMessageId: string | null = null;
+        let qstashRegionUrl: string | null = null;
+        if (
+          activeQStash &&
+          botToken &&
+          triggerAtMs > now + 2_000 &&
+          triggerAtMs <= now + QSTASH_MAX_DELAY_MS
+        ) {
+          const pub = await publishToQStash(activeQStash, botToken, {
+            dedupKey: `grimoire-${taskId}-${Math.floor(triggerAtMs / 1000)}`,
+            chatId,
+            text: message,
+            triggerAtMs,
+          });
+          if (pub.ok && pub.messageId) {
+            qstashMessageId = pub.messageId;
+            qstashRegionUrl = activeQStash.regionUrl;
+          }
         }
 
         scheduledReminders.set(taskId, {
@@ -756,12 +1219,18 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
           message,
           sent: false,
           attempts: 0,
+          qstashMessageId,
+          qstashRegionUrl,
         });
         accepted++;
       }
 
       for (const existingId of Array.from(scheduledReminders.keys())) {
         if (!activeIds.has(existingId)) {
+          const removed = scheduledReminders.get(existingId);
+          if (removed?.qstashMessageId) {
+            await cancelQStashMessage(removed.qstashMessageId, removed.qstashRegionUrl);
+          }
           scheduledReminders.delete(existingId);
         }
       }
@@ -775,6 +1244,11 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
         scheduledCount: remainingEntries.length,
         acceptedCount: accepted,
         scheduledIds: remainingEntries.map((r) => r.taskId),
+        cloudScheduledIds: remainingEntries
+          .filter((r) => Boolean(r.qstashMessageId))
+          .map((r) => r.taskId),
+        qstashConfigured: Boolean(activeQStash),
+        qstashRegionUrl: activeQStash?.regionUrl ?? null,
         recentDispatches: getRecentDispatches(),
       });
     }
@@ -786,6 +1260,7 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
     scheduleLimiter,
     async (req: Request, res: Response) => {
       maybeRehydrateSessionToken(req.body?.botToken);
+      maybeRehydrateQStash(req.body?.qstashToken, req.body?.qstashUrl);
       const dispatchedNow = await processDueScheduledReminders();
       const remainingEntries = Array.from(scheduledReminders.values()).filter((r) => !r.sent);
       res.json({
@@ -793,6 +1268,9 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
         dispatchedNow,
         scheduledCount: remainingEntries.length,
         scheduledIds: remainingEntries.map((r) => r.taskId),
+        cloudScheduledIds: remainingEntries
+          .filter((r) => Boolean(r.qstashMessageId))
+          .map((r) => r.taskId),
         recentDispatches: getRecentDispatches(),
       });
     }
@@ -823,9 +1301,13 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
     '/api/telegram/schedule/:taskId',
     verifyMutationOrigin,
     scheduleLimiter,
-    (req: Request, res: Response) => {
+    async (req: Request, res: Response) => {
       const taskId = String(req.params.taskId || '').trim();
       if (TASK_ID_REGEX.test(taskId)) {
+        const existing = scheduledReminders.get(taskId);
+        if (existing?.qstashMessageId) {
+          await cancelQStashMessage(existing.qstashMessageId, existing.qstashRegionUrl);
+        }
         scheduledReminders.delete(taskId);
         persistState();
         armNextServerTimer();
@@ -850,10 +1332,16 @@ export function createTelegramAppBundle(options?: TelegramAppOptions): TelegramA
     sseClients.add(res);
     const sendSnapshot = () => {
       const activeEntries = Array.from(scheduledReminders.values()).filter((r) => !r.sent);
+      const activeQStash = getActiveQStashConfig();
       res.write(
         `event: sync\ndata: ${JSON.stringify({
           scheduledCount: activeEntries.length,
           scheduledIds: activeEntries.map((r) => r.taskId),
+          cloudScheduledIds: activeEntries
+            .filter((r) => Boolean(r.qstashMessageId))
+            .map((r) => r.taskId),
+          qstashConfigured: Boolean(activeQStash),
+          qstashRegionUrl: activeQStash?.regionUrl ?? null,
           recentDispatches: getRecentDispatches(),
           lastCronPingAt,
         })}\n\n`
